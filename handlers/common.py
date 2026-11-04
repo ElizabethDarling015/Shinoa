@@ -20,6 +20,8 @@ async def delete_or_stub(message) -> None:
     """
     Удаляет сообщение бота. Если удалить нельзя (старше 48 часов),
     заменяет его текст на заглушку «Тут что-то было...» и убирает кнопки.
+    У сообщений с файлом/фото/видео текста нет — заглушка ставится в подпись,
+    сам файл остаётся (Telegram не даёт превратить медиа в текст).
     """
     try:
         await message.delete()
@@ -27,14 +29,24 @@ async def delete_or_stub(message) -> None:
     except Exception as e:
         _logger.info("Не удалось удалить сообщение %s, ставлю заглушку: %s",
                      getattr(message, "message_id", "?"), e)
+
+    is_media = getattr(message, "text", None) is None
     try:
-        await message.edit_text(DELETED_STUB_TEXT, parse_mode="HTML", reply_markup=None)
+        if is_media:
+            await message.edit_caption(caption=DELETED_STUB_TEXT, parse_mode="HTML", reply_markup=None)
+        else:
+            await message.edit_text(DELETED_STUB_TEXT, parse_mode="HTML", reply_markup=None)
+        return
+    except Exception as e:
+        if "message is not modified" in str(e).lower():
+            return
+        _logger.info("Не удалось поставить заглушку в сообщение %s: %s",
+                     getattr(message, "message_id", "?"), e)
+    # Последний шанс (например, у стикера нет подписи) — хотя бы снимаем кнопки
+    try:
+        await message.edit_reply_markup(reply_markup=None)
     except Exception:
-        # Например, у сообщения с фото/файлом нет текста — хотя бы снимаем кнопки
-        try:
-            await message.edit_reply_markup(reply_markup=None)
-        except Exception:
-            pass
+        pass
 
 # ──────────────────────────────────────────────
 # Inline клавиатуры (для нового /week и меню)

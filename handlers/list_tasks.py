@@ -5,7 +5,7 @@
 """
 
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytz
 from aiogram import Router, F
@@ -153,6 +153,7 @@ async def cb_tasks_today(call: CallbackQuery):
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [
                 InlineKeyboardButton(text="✅ Выполнено", callback_data=f"task_act:done:{task['id']}"),
+                InlineKeyboardButton(text="➡️ На завтра", callback_data=f"task_act:tmrw:{task['id']}"),
                 InlineKeyboardButton(text="❌ Закрыть", callback_data=f"task_act:hide:{task['id']}"),
                 InlineKeyboardButton(text="🗑 Удалить", callback_data=f"task_act:del:{task['id']}"),
             ]
@@ -160,9 +161,53 @@ async def cb_tasks_today(call: CallbackQuery):
         await call.message.answer(text, parse_mode="HTML", reply_markup=kb)
 
 
+async def _move_task_to_tomorrow(task: dict):
+    """
+    Переносит задачу «на день» на завтра: меняет due_date и пересоздаёт
+    напоминание на время утренней сводки завтрашнего дня.
+    Часовой пояс — тот же, что при создании задачи и в планировщике.
+    """
+    task_id, chat_id = task["id"], task["chat_id"]
+    tz = pytz.timezone(DEFAULT_TIMEZONE)
+    due = datetime.now(tz).date() + timedelta(days=1)
+
+    await db.set_task_due_date(task_id, chat_id, due.isoformat())
+
+    # Старое напоминание (если ещё не отправлено) больше не нужно
+    old_schedule_ids = await db.delete_schedules_for_task(task_id)
+    if _scheduler:
+        _scheduler.remove_all_for_task(old_schedule_ids)
+
+    user = await db.get_user(chat_id)
+    time_str = (user or {}).get("digest_time") or "07:00"
+    try:
+        hour, minute = map(int, time_str.split(":"))
+        datetime.min.time().replace(hour=hour, minute=minute)  # проверка диапазона
+    except ValueError:
+        time_str = "07:00"
+
+    schedule_id = await db.add_schedule(task_id=task_id, time=time_str, one_shot=True)
+    if _scheduler:
+        _scheduler.add_task_schedule({
+            "id": schedule_id,
+            "task_id": task_id,
+            "time": time_str,
+            "task_type": "morning",
+            "task_due_date": due.isoformat(),
+            "chat_id": chat_id,
+            "title": task["title"],
+            "text": task.get("text") or task["title"],
+            "priority": task.get("priority", "medium"),
+            "one_shot": True,
+        })
+
+    logger.info("Задача на день #%s перенесена на %s (напоминание в %s)", task_id, due, time_str)
+    return due
+
+
 @router.callback_query(F.data.startswith("task_act:"))
 async def cb_task_action(call: CallbackQuery):
-    """Обработчик кнопок Выполнено / Закрыть / Удалить для утренних задач"""
+    """Обработчик кнопок Выполнено / На завтра / Закрыть / Удалить для утренних задач"""
     parts = call.data.split(":")
     action = parts[1]
     task_id = int(parts[2])
@@ -181,6 +226,17 @@ async def cb_task_action(call: CallbackQuery):
                 _scheduler.remove_all_for_task(schedule_ids)
 
         await call.answer("🗑 Задача удалена навсегда!", show_alert=True)
+        await delete_or_stub(call.message)
+
+    elif action == "tmrw":
+        task = await db.get_task(task_id)
+        if not task or task["chat_id"] != chat_id or task.get("status") != "active":
+            await call.answer("Задача не найдена — возможно, уже выполнена или удалена.", show_alert=True)
+            await delete_or_stub(call.message)
+            return
+
+        due = await _move_task_to_tomorrow(task)
+        await call.answer(f"➡️ Перенесено на завтра ({due.strftime('%d.%m')})", show_alert=True)
         await delete_or_stub(call.message)
 
     elif action == "done":

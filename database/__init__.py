@@ -5,6 +5,7 @@ from database.tasks import (
     get_todays_morning_tasks,
     morning_due_date,
     get_pending_dated_morning_schedules,
+    set_task_due_date,
     CATEGORIES, PRIORITIES, TYPES,
 )
 from database.schedules import (
@@ -34,6 +35,7 @@ __all__ = [
     "get_todays_morning_tasks",
     "morning_due_date",
     "get_pending_dated_morning_schedules",
+    "set_task_due_date",
     "CATEGORIES", "PRIORITIES", "TYPES",
     "add_schedule", "get_schedules", "deactivate_schedule",
     "delete_schedules_for_task", "get_all_active_schedules",

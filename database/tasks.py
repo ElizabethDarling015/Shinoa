@@ -96,6 +96,17 @@ async def delete_task(task_id: int, chat_id: int) -> bool:
         return cur.rowcount > 0
 
 
+async def set_task_due_date(task_id: int, chat_id: int, due_date: str) -> bool:
+    """Переносит задачу «на день» на другую локальную дату 'YYYY-MM-DD'."""
+    async with get_db() as db:
+        cur = await db.execute(
+            "UPDATE tasks SET due_date = ? WHERE id = ? AND chat_id = ? AND status = 'active'",
+            (due_date, task_id, chat_id),
+        )
+        await db.commit()
+        return cur.rowcount > 0
+
+
 async def get_stats(chat_id: int) -> dict:
     async with get_db() as db:
         async with db.execute(
