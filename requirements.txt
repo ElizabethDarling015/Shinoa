@@ -4,6 +4,7 @@ apscheduler==3.10.4
 aiosqlite==0.20.0
 pytz==2024.1
 aiohttp==3.9.5
+telethon==1.36.0
 python-dotenv
 certifi
 pytz

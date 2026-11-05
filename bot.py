@@ -33,7 +33,7 @@ from scheduler import ReminderScheduler
 from middlewares.access import AccessMiddleware
 from middlewares.view_state_cleanup import ViewStateCleanupMiddleware
 from services.bot_session import ProxySwitchableSession
-
+from monitor import init_monitor, stop_monitor
 
 def parse_args():
     """Парсит аргументы командной строки."""
@@ -419,6 +419,7 @@ async def main():
     dp.include_router(main_router)
     dp.include_router(goodbye_router)   # ← роутер для кнопки прощания
 
+    await init_monitor(bot)
     # ──────────────────────────────────────────
     # Регистрация команд меню (выполняется при старте)
     # ──────────────────────────────────────────

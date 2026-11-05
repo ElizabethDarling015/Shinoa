@@ -29,7 +29,7 @@ def get_data_processing_keyboard() -> InlineKeyboardMarkup:
         ],
         [
             InlineKeyboardButton(text="🔐 2FA", callback_data="tfa:menu"),
-            InlineKeyboardButton(text="➖", callback_data="data_stub"),
+            InlineKeyboardButton(text="👁 Наблюдение", callback_data="mon:menu"),
         ],
     ]
 

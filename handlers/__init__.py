@@ -5,6 +5,7 @@
 from aiogram import Router
 
 from handlers import services_control, totp, weekly, monthly, daily, list_tasks, snooze, habits, archive, stats, settings, data_processing, proxy
+from monitor import monitor_router 
 
 main_router = Router()
 # services_control — ПЕРВЫМ: его message-хендлеры узко привязаны к конкретному
@@ -17,6 +18,7 @@ main_router.include_router(services_control.router)
 # totp — тоже рано: шаги «название»/«ключ» ловят обычный текст и не должны
 # уступать его архиву (идеи/поиск)
 main_router.include_router(totp.router)
+main_router.include_router(monitor_router)   # ⭐ НОВОЕ
 main_router.include_router(proxy.router)
 main_router.include_router(weekly.router)
 main_router.include_router(monthly.router)
