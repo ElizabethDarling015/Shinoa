@@ -240,25 +240,17 @@ async def cb_task_action(call: CallbackQuery):
         await delete_or_stub(call.message)
 
     elif action == "done":
-        task = await db.get_task(task_id)
-        if task and task["chat_id"] == chat_id:
-            from database.connection import get_db
-            async with get_db() as conn:
-                await conn.execute(
-                    """
-                    INSERT INTO completed_tasks (original_task_id, chat_id, title, text, category, priority)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    """,
-                    (task_id, chat_id, task['title'], task.get('text'), task['category'], task['priority'])
-                )
-                await conn.commit()
+        tz = pytz.timezone(DEFAULT_TIMEZONE)
+        result = await db.archive_completed_morning_task(task_id, chat_id, tz)
+        if result is None:
+            await call.answer("Задача не найдена — возможно, она была удалена.", show_alert=True)
+            await delete_or_stub(call.message)
+            return
 
-            schedule_ids = await db.delete_schedules_for_task(task_id)
-            await db.delete_task(task_id, chat_id)
-            if _scheduler:
-                _scheduler.remove_all_for_task(schedule_ids)
+        if _scheduler:
+            _scheduler.remove_all_for_task(result["schedule_ids"])
 
-        await call.answer("✅ Задача выполнена и перенесена в архив!", show_alert=True)
+        await call.answer(db.archive_done_message(result), show_alert=True)
         await delete_or_stub(call.message)
 
 
@@ -570,7 +562,7 @@ async def cmd_test_backup(message: Message):
     first_day_last_month = last_day_last_month.replace(day=1)
 
     sql = """
-        SELECT title, category, priority, completed_at
+        SELECT title, category, priority, completed_at, due_date, overdue_days
         FROM completed_tasks
         WHERE chat_id = ? AND date(completed_at) BETWEEN ? AND ?
         ORDER BY completed_at ASC
@@ -584,9 +576,16 @@ async def cmd_test_backup(message: Message):
         return
 
     text = f"📊 <b>Тест отчета за {first_day_last_month.strftime('%B %Y')}:</b>\n\n"
-    text += f"✅ Выполнено задач: <b>{len(rows)}</b>\n\n"
+    overdue = sum(1 for r in rows if (r['overdue_days'] or 0) > 0)
+    text += f"✅ Выполнено задач: <b>{len(rows)}</b>"
+    if overdue:
+        text += f" (из них с просрочкой: <b>{overdue}</b>)"
+    text += "\n\n"
     for r in rows:
-        text += f"• {r['title']} <i>({r['category']})</i>\n"
+        line = f"• {r['title']} <i>({r['category']})</i>"
+        if (r['overdue_days'] or 0) > 0:
+            line += f" ⏰ <i>просрочена на {r['overdue_days']} дн.</i>"
+        text += line + "\n"
 
     await message.answer(text, parse_mode="HTML")
 

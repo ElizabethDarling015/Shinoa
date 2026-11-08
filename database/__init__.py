@@ -6,6 +6,8 @@ from database.tasks import (
     morning_due_date,
     get_pending_dated_morning_schedules,
     set_task_due_date,
+    archive_completed_morning_task,
+    archive_done_message,
     CATEGORIES, PRIORITIES, TYPES,
 )
 from database.schedules import (
@@ -36,6 +38,8 @@ __all__ = [
     "morning_due_date",
     "get_pending_dated_morning_schedules",
     "set_task_due_date",
+    "archive_completed_morning_task",
+    "archive_done_message",
     "CATEGORIES", "PRIORITIES", "TYPES",
     "add_schedule", "get_schedules", "deactivate_schedule",
     "delete_schedules_for_task", "get_all_active_schedules",

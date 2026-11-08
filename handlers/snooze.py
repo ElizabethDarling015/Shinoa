@@ -32,43 +32,29 @@ def set_scheduler(scheduler):
 @router.callback_query(F.data.startswith("done:"))
 async def cb_done(call: CallbackQuery):
     task_id = int(call.data.split(":")[1])
-    task = await db.get_task(task_id)
+    chat_id = call.message.chat.id
 
-    if not task or task["chat_id"] != call.message.chat.id:
+    # Задача «на день» уходит в архив выполненных — даже если просрочена
+    # и утренняя сводка её уже убрала (в архиве будет отметка о просрочке)
+    tz = pytz.timezone(DEFAULT_TIMEZONE)
+    result = await db.archive_completed_morning_task(task_id, chat_id, tz)
+    if result is not None:
+        if _scheduler:
+            _scheduler.remove_all_for_task(result["schedule_ids"])
+        await delete_or_stub(call.message)
+        await call.answer(db.archive_done_message(result), show_alert=result["overdue_days"] > 0)
+        return
+
+    task = await db.get_task(task_id)
+    if not task or task["chat_id"] != chat_id:
         await call.answer("Задача не найдена.🙄", show_alert=True)
         return
 
-    if task["type"] == "morning":
-        # НОВАЯ ЛОГИКА: morning-задача уходит в архив выполненных
-        from database.connection import get_db
-        async with get_db() as conn:
-            await conn.execute(
-                """
-                INSERT INTO completed_tasks
-                    (original_task_id, chat_id, title, text, category, priority)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    task_id,
-                    call.message.chat.id,
-                    task["title"],
-                    task.get("text"),
-                    task["category"],
-                    task["priority"],
-                ),
-            )
-            await conn.commit()
-
-        schedule_ids = await db.delete_schedules_for_task(task_id)
-        await db.delete_task(task_id, call.message.chat.id)
-        if _scheduler:
-            _scheduler.remove_all_for_task(schedule_ids)
-    else:
-        # Старая логика для постоянных задач (daily/weekly/monthly)
-        await db.complete_task(task_id, call.message.chat.id)
-        schedules = await db.get_schedules(task_id)
-        if _scheduler:
-            _scheduler.remove_all_for_task([s["id"] for s in schedules])
+    # Постоянные задачи (daily/weekly/monthly) — старая логика
+    await db.complete_task(task_id, chat_id)
+    schedules = await db.get_schedules(task_id)
+    if _scheduler:
+        _scheduler.remove_all_for_task([s["id"] for s in schedules])
 
     # Удаляем сообщение напоминания из чата (старше 48ч — заглушка)
     await delete_or_stub(call.message)

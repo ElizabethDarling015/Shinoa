@@ -220,3 +220,73 @@ async def get_pending_dated_morning_schedules(chat_id: int) -> list[dict]:
     async with get_db() as db:
         async with db.execute(query, (chat_id,)) as cur:
             return [dict(r) for r in await cur.fetchall()]
+
+
+async def archive_completed_morning_task(task_id: int, chat_id: int, tz) -> dict | None:
+    """
+    Отмечает задачу «на день» выполненной и кладёт её в архив (completed_tasks).
+
+    Работает и для просроченных задач, которые утренняя сводка уже убрала
+    (status = 'deleted'): в архив пишется день задачи (due_date) и на сколько
+    дней она просрочена (overdue_days).
+
+    Возвращает {"task": ..., "due_date": date, "overdue_days": int,
+    "already": bool, "schedule_ids": [...]} или None, если задачи нет.
+    """
+    today = datetime.datetime.now(tz).date()
+
+    async with get_db() as db:
+        async with db.execute(
+            "SELECT * FROM tasks WHERE id = ? AND chat_id = ? AND type = 'morning'",
+            (task_id, chat_id),
+        ) as cur:
+            row = await cur.fetchone()
+        if not row:
+            return None
+        task = dict(row)
+
+        due = morning_due_date(task, tz)
+        overdue_days = max((today - due).days, 0)
+
+        # 'deleted' бывает и у задач, удалённых вручную. Их не воскрешаем:
+        # из удалённых в архив попадают только просроченные (убранные сводкой).
+        if task["status"] == "deleted" and overdue_days == 0:
+            return None
+
+        async with db.execute(
+            "SELECT 1 FROM completed_tasks WHERE original_task_id = ? AND chat_id = ? LIMIT 1",
+            (task_id, chat_id),
+        ) as cur:
+            already = await cur.fetchone() is not None
+
+        if not already:
+            await db.execute(
+                """
+                INSERT INTO completed_tasks
+                    (original_task_id, chat_id, title, text, category, priority, due_date, overdue_days)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (task_id, chat_id, task["title"], task.get("text"), task["category"],
+                 task["priority"], due.isoformat(), overdue_days),
+            )
+
+        async with db.execute("SELECT id FROM schedules WHERE task_id = ?", (task_id,)) as cur:
+            schedule_ids = [r[0] for r in await cur.fetchall()]
+        await db.execute("DELETE FROM schedules WHERE task_id = ?", (task_id,))
+        await db.execute(
+            "UPDATE tasks SET status = 'deleted' WHERE id = ? AND chat_id = ?", (task_id, chat_id)
+        )
+        await db.commit()
+
+    return {"task": task, "due_date": due, "overdue_days": overdue_days,
+            "already": already, "schedule_ids": schedule_ids}
+
+
+def archive_done_message(result: dict) -> str:
+    """Текст всплывающего ответа после «Выполнено» для задачи «на день»."""
+    if result["already"]:
+        return "✅ Эта задача уже есть в архиве выполненных."
+    if result["overdue_days"] > 0:
+        return (f"✅ Выполнено с опозданием: задача была на {result['due_date'].strftime('%d.%m')} "
+                f"(+{result['overdue_days']} дн.). В архиве стоит отметка о просрочке.")
+    return "✅ Задача выполнена и перенесена в архив!"
