@@ -15,7 +15,13 @@ import argparse
 
 from aiogram import Bot, Dispatcher, F, Router, types
 from aiogram.client.default import DefaultBotProperties
-from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.exceptions import (
+    TelegramBadRequest,
+    TelegramForbiddenError,
+    TelegramNetworkError,
+    TelegramRetryAfter,
+    TelegramServerError,
+)
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
     BotCommand,
@@ -272,21 +278,64 @@ STARTUP_KEYBOARD = InlineKeyboardMarkup(
 )
 
 
-async def send_startup_message(bot: Bot):
-    """Отправляет приветственное сообщение при обычном запуске бота."""
-    for chat_id in ALLOWED_USERS:
+# Паузы между повторами, если при старте нет связи с Telegram (сумма ≈ 10 минут).
+STARTUP_RETRY_DELAYS = (5, 10, 20, 40, 60, 120, 300)
+
+# Фоновые задачи рассылки: держим ссылки, чтобы их не собрал сборщик мусора
+_startup_tasks: set[asyncio.Task] = set()
+
+
+async def _send_startup_to(bot: Bot, chat_id: int):
+    """Приветствие одному пользователю с повторами при сбоях связи."""
+    delays = (0,) + STARTUP_RETRY_DELAYS
+    for attempt, delay in enumerate(delays, start=1):
+        if delay:
+            await asyncio.sleep(delay)
         try:
             await bot.send_message(chat_id, STARTUP_TEXT, reply_markup=STARTUP_KEYBOARD)
-            logger.info(f"Стартовое приветствие отправлено пользователю {chat_id}")
+            logger.info(
+                "Стартовое приветствие отправлено пользователю %s%s",
+                chat_id, f" (с {attempt}-й попытки)" if attempt > 1 else "",
+            )
+            return
         except TelegramForbiddenError:
             logger.warning(f"Пользователь {chat_id} заблокировал бота или ещё не нажал /start")
+            return
         except TelegramBadRequest as e:
             if "chat not found" in str(e).lower():
                 logger.warning(f"Chat not found для {chat_id}. Возможно, пользователь ещё не запускал бота или указан неверный ID.")
             else:
                 logger.warning(f"TelegramBadRequest для {chat_id}: {e}")
+            return
+        except TelegramRetryAfter as e:
+            # Telegram просит подождать — ждём сколько сказано и пробуем снова
+            logger.warning("Стартовое приветствие %s: flood-лимит, жду %s с", chat_id, e.retry_after)
+            await asyncio.sleep(e.retry_after)
+        except (TelegramNetworkError, TelegramServerError) as e:
+            if attempt < len(delays):
+                logger.warning(
+                    "Стартовое приветствие %s: нет связи с Telegram (%s), повтор через %s с",
+                    chat_id, e, delays[attempt],
+                )
+            else:
+                logger.error("Стартовое приветствие %s так и не отправлено: %s", chat_id, e)
         except Exception as e:
             logger.warning(f"Не удалось отправить стартовое приветствие пользователю {chat_id}: {e}")
+            return
+
+
+async def send_startup_message(bot: Bot):
+    """
+    Отправляет приветственное сообщение при обычном запуске бота.
+
+    Рассылка идёт в фоне: если сразу после включения нет связи с Telegram,
+    приветствие повторяется с паузами (STARTUP_RETRY_DELAYS) и не задерживает
+    запуск polling'а.
+    """
+    for chat_id in ALLOWED_USERS:
+        task = asyncio.create_task(_send_startup_to(bot, chat_id))
+        _startup_tasks.add(task)
+        task.add_done_callback(_startup_tasks.discard)
 
 
 # ──────────────────────────────────────────────
@@ -554,6 +603,8 @@ async def main():
         logger.exception("Критическая ошибка в main(): %s", e)
     finally:
         # Прощание и очистка — ТЕПЕРЬ при любой остановке, в любой фазе
+        for task in list(_startup_tasks):
+            task.cancel()  # недоотправленное приветствие больше не нужно
         try:
             await send_goodbye_message(bot)
         except Exception as e:
