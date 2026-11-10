@@ -275,3 +275,57 @@ def priority_from_text(text: str) -> str | None:
         "🟢 Тир-3": "low", "🟢 когда-нибудь": "low", "когда-нибудь": "low", "low": "low",
     }
     return mapping.get(text.strip().lower())
+
+
+# ──────────────────────────────────────────────────────────
+# Мастера создания задач: защита последнего шага
+# ──────────────────────────────────────────────────────────
+
+async def claim_final_step(state, expected_state) -> dict | None:
+    """
+    «Забирает» данные мастера и сразу сбрасывает его состояние — до записи в БД.
+
+    Если на последнем шаге нажать кнопку дважды (или Telegram доставит
+    нажатие повторно), второй обработчик увидит, что мастер уже не на этом
+    шаге, получит None и ничего не создаст. Работает атомарно для
+    MemoryStorage: между проверкой и очисткой нет переключений event loop.
+    """
+    if await state.get_state() != expected_state.state:
+        return None
+    data = await state.get_data()
+    await state.clear()
+    return data
+
+
+def container_id_from(data: dict) -> int | None:
+    """ID сообщения-контейнера мастера из данных состояния."""
+    return data.get("base_msg_id") or data.get("bot_msg_id")
+
+
+# ──────────────────────────────────────────────────────────
+# Ограничение длины задачи
+# ──────────────────────────────────────────────────────────
+
+# Название + текст задачи вместе. Напоминание — одно сообщение Telegram
+# (лимит 4096 символов), запас оставлен под эмодзи, время и пометки.
+MAX_TASK_CHARS = 3000
+
+
+async def reject_too_long(message, user_text: str, used: int = 0) -> bool:
+    """
+    Если вместе с уже введённым (used — длина названия) текст длиннее
+    MAX_TASK_CHARS — отвечает с подсказкой и возвращает True.
+    Сообщение пользователя не удаляется, чтобы текст можно было скопировать
+    и сократить.
+    """
+    total = used + len(user_text)
+    if total <= MAX_TASK_CHARS:
+        return False
+    left = MAX_TASK_CHARS - used
+    if used:
+        hint = (f"Название и текст вместе — не больше {MAX_TASK_CHARS} символов. "
+                f"Название уже занимает {used}, на текст осталось {left}, а в сообщении {len(user_text)}.")
+    else:
+        hint = f"Не больше {MAX_TASK_CHARS} символов, а в сообщении {len(user_text)}."
+    await message.reply(f"✂️ Слишком длинно. {hint}\nСократи и пришли ещё раз.")
+    return True

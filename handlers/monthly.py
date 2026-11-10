@@ -22,7 +22,12 @@ from handlers.common import (
     get_month_category_inline,
     get_monthly_priority_inline,
     parse_time,
+    claim_final_step,
+    container_id_from,
+    reject_too_long,
 )
+
+from scheduler.triggers import max_day_in_month
 
 logger = logging.getLogger(__name__)
 router = Router()
@@ -39,6 +44,9 @@ MONTHS = {
     "мая": 5, "июня": 6, "июля": 7, "августа": 8,
     "сентября": 9, "октября": 10, "ноября": 11, "декабря": 12,
 }
+MONTHS_GENITIVE = ["", "января", "февраля", "марта", "апреля", "мая", "июня",
+                   "июля", "августа", "сентября", "октября", "ноября", "декабря"]
+
 MONTH_NAMES = ["", "Январь", "Февраль", "Март", "Апрель", "Май", "Июнь",
                "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"]
 
@@ -137,6 +145,20 @@ def _month_priority_question(mode: str, title: str, text: str, category: str) ->
     )
 
 
+def _short_month_note(day: int) -> str:
+    """Пояснение для 29–31 числа в режиме «каждый месяц»."""
+    if day <= 28:
+        return ""
+    return f"⚠️ В месяцах, где нет {day}-го числа, напоминание придёт в последний день месяца."
+
+
+def _leap_note(day: int, month: int, prefix: str = "") -> str:
+    """Пояснение для 29 февраля в режиме «раз в год»."""
+    if day == 29 and month == 2:
+        return prefix + "⚠️ В невисокосные годы напоминание придёт 28 февраля."
+    return ""
+
+
 def _month_day_question(mode: str, title: str, text: str, category: str, priority: str) -> str:
     mode_label = "По числу месяца" if mode == "day" else "По дате (число+месяц)"
     priority_label = db.PRIORITIES.get(priority, priority)
@@ -150,7 +172,7 @@ def _month_day_question(mode: str, title: str, text: str, category: str, priorit
 
 def _month_month_question(mode: str, title: str, text: str, category: str, priority: str, day: int) -> str:
     priority_label = db.PRIORITIES.get(priority, priority)
-    warning = "\n\n⚠️ В некоторых месяцах нет этого числа — напоминание не придёт." if day > 28 else ""
+    warning = ""
     return (
         f"📅 <b>Ежемесячное напоминание</b> · <i>По дате (число+месяц)</i>\n\n"
         f"<i>Название:</i> «{escape(_truncate_for_display(title))}»\n"
@@ -162,7 +184,9 @@ def _month_month_question(mode: str, title: str, text: str, category: str, prior
 
 def _month_time_question_day_mode(title: str, text: str, category: str, priority: str, day: int) -> str:
     priority_label = db.PRIORITIES.get(priority, priority)
-    warning = "\n\n⚠️ В некоторых месяцах нет этого числа — напоминание не придёт." if day > 28 else ""
+    warning = _short_month_note(day)
+    if warning:
+        warning = "\n\n" + warning
     return (
         f"📅 <b>Ежемесячное напоминание</b> · <i>По числу месяца</i>\n\n"
         f"<i>Название:</i> «{escape(_truncate_for_display(title))}»\n"
@@ -179,7 +203,7 @@ def _month_time_question_date_mode(title: str, text: str, category: str, priorit
         f"📅 <b>Ежемесячное напоминание</b> · <i>По дате (число+месяц)</i>\n\n"
         f"<i>Название:</i> «{escape(_truncate_for_display(title))}»\n"
         f"<i>Категория:</i> <b>{escape(category)}</b> · <i>Приоритет:</i> <b>{escape(priority_label)}</b>\n"
-        f"<i>Дата:</i> <b>{day} {escape(month_name.lower())}</b> каждый год\n\n"
+        f"<i>Дата:</i> <b>{day} {escape(month_name.lower())}</b> каждый год{_leap_note(day, month, prefix=chr(10)*2)}\n\n"
         "В какое <b>время</b>? Формат ЧЧ:ММ\nПример: <code>10:00</code>"
     )
 
@@ -190,7 +214,8 @@ def _month_success_text_day_mode(title: str, text: str, category: str, priority:
         "✅ <b>Ежемесячное напоминание создано!</b>\n\n"
         f"📌 {escape(title)}\n"
         f"📅 каждое {day}-е число в {escape(time_str)}\n"
-        f"🏷 {escape(category)} · {escape(priority_label)}\n\n"
+        + (f"<i>{escape(_short_month_note(day))}</i>\n" if day > 28 else "")
+        + f"🏷 {escape(category)} · {escape(priority_label)}\n\n"
         f"<i>{escape(_truncate_for_display(text))}</i>"
     )
 
@@ -202,7 +227,8 @@ def _month_success_text_date_mode(title: str, text: str, category: str, priority
         "✅ <b>Ежемесячное напоминание создано!</b>\n\n"
         f"📌 {escape(title)}\n"
         f"📅 каждый год {day} {escape(month_name.lower())} в {escape(time_str)}\n"
-        f"🏷 {escape(category)} · {escape(priority_label)}\n\n"
+        + (f"<i>{escape(_leap_note(day, month))}</i>\n" if _leap_note(day, month) else "")
+        + f"🏷 {escape(category)} · {escape(priority_label)}\n\n"
         f"<i>{escape(_truncate_for_display(text))}</i>"
     )
 
@@ -349,22 +375,22 @@ async def _handle_mode_selection(
     )
 
 
-@router.callback_query(F.data == "monthly_mode_day")
+@router.callback_query(NewMonthly.mode, F.data == "monthly_mode_day")
 async def cb_mode_day(call: CallbackQuery, state: FSMContext):
     await _handle_mode_selection("day", call, state)
 
 
-@router.callback_query(F.data == "month_mode:day")
+@router.callback_query(NewMonthly.mode, F.data == "month_mode:day")
 async def cb_mode_day_new(call: CallbackQuery, state: FSMContext):
     await _handle_mode_selection("day", call, state)
 
 
-@router.callback_query(F.data == "monthly_mode_date")
+@router.callback_query(NewMonthly.mode, F.data == "monthly_mode_date")
 async def cb_mode_date(call: CallbackQuery, state: FSMContext):
     await _handle_mode_selection("date", call, state)
 
 
-@router.callback_query(F.data == "month_mode:date")
+@router.callback_query(NewMonthly.mode, F.data == "month_mode:date")
 async def cb_mode_date_new(call: CallbackQuery, state: FSMContext):
     await _handle_mode_selection("date", call, state)
 
@@ -397,6 +423,9 @@ async def step_title(message: Message, state: FSMContext):
             "Данные потерялись. Начни заново через /monthly.",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=_make_nav_keyboard()),
         )
+        return
+
+    if await reject_too_long(message, user_text):
         return
 
     await state.update_data(title=user_text)
@@ -445,6 +474,9 @@ async def step_text(message: Message, state: FSMContext):
         )
         return
 
+    if await reject_too_long(message, user_text, used=len(title or "")):
+        return
+
     await state.update_data(text=user_text)
     await state.set_state(NewMonthly.category)
 
@@ -463,7 +495,7 @@ async def step_text(message: Message, state: FSMContext):
         pass
 
 
-@router.callback_query(F.data.startswith("month_cat:"))
+@router.callback_query(NewMonthly.category, F.data.startswith("month_cat:"))
 async def cb_category_monthly(call: CallbackQuery, state: FSMContext):
     """Обработчик выбора категории для /monthly"""
     if not call.message:
@@ -501,7 +533,7 @@ async def cb_category_monthly(call: CallbackQuery, state: FSMContext):
     )
 
 
-@router.callback_query(F.data.startswith("month_pri:"))
+@router.callback_query(NewMonthly.priority, F.data.startswith("month_pri:"))
 async def cb_priority_monthly(call: CallbackQuery, state: FSMContext):
     if not call.message:
         await call.answer("Сообщение было удалено. Начни заново через /monthly", show_alert=True)
@@ -703,6 +735,25 @@ async def step_month(message: Message, state: FSMContext):
         )
         return
 
+    if day > max_day_in_month(month_num):
+        # «31 февраля», «31 апреля» — такой даты не бывает: просим число заново
+        await state.set_state(NewMonthly.day)
+        await _edit_month_container(
+            bot=message.bot,
+            chat_id=message.chat.id,
+            state=state,
+            text=_month_day_question(mode, title, text, category, priority)
+            + f"\n\n⚠️ {day} {escape(MONTHS_GENITIVE[month_num])} не бывает — "
+              f"в этом месяце не больше {max_day_in_month(month_num)} дней. Введите число заново.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=_make_nav_keyboard()),
+            fallback_message=message,
+        )
+        try:
+            await message.delete()
+        except Exception:
+            pass
+        return
+
     await state.update_data(month=month_num)
     await state.set_state(NewMonthly.time)
 
@@ -781,6 +832,11 @@ async def step_time(message: Message, state: FSMContext):
 
     task_type = "monthly_day" if mode == "day" else "monthly_date"
 
+    claimed = await claim_final_step(state, NewMonthly.time)
+    if claimed is None:
+        return  # повторная отправка — задача уже создаётся/создана
+    container_id = container_id_from(claimed) or message.message_id
+
     task_id = await db.create_task(
         chat_id=message.chat.id,
         title=title,
@@ -813,9 +869,6 @@ async def step_time(message: Message, state: FSMContext):
         }
         _scheduler.add_task_schedule(schedule)
 
-    container_id = await _get_month_container_id(state) or message.message_id
-
-    await state.clear()
 
     if mode == "day":
         success_text = _month_success_text_day_mode(title, text, category, priority, day, time_str)

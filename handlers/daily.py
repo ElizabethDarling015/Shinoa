@@ -26,6 +26,9 @@ from handlers.common import (
     get_daily_priority_inline,
     parse_time,
     priority_from_text,
+    claim_final_step,
+    container_id_from,
+    reject_too_long,
 )
 
 logger = logging.getLogger(__name__)
@@ -287,6 +290,9 @@ async def daily_title(message: Message, state: FSMContext):
             pass
         return
 
+    if await reject_too_long(message, user_text):
+        return
+
     await state.update_data(title=user_text)
     await state.set_state(NewDaily.text)
 
@@ -336,6 +342,9 @@ async def daily_text(message: Message, state: FSMContext):
         )
         return
 
+    if await reject_too_long(message, user_text, used=len(title or "")):
+        return
+
     await state.update_data(text=user_text)
     await state.set_state(NewDaily.category)
 
@@ -355,7 +364,7 @@ async def daily_text(message: Message, state: FSMContext):
         pass
 
 
-@router.callback_query(F.data.startswith("daily_cat:"))
+@router.callback_query(NewDaily.category, F.data.startswith("daily_cat:"))
 async def cb_category_daily(call: CallbackQuery, state: FSMContext):
     """Обработчик выбора категории для /daily"""
     if not call.message:
@@ -393,7 +402,7 @@ async def cb_category_daily(call: CallbackQuery, state: FSMContext):
     )
 
 
-@router.callback_query(F.data.startswith("daily_pri:"))
+@router.callback_query(NewDaily.priority, F.data.startswith("daily_pri:"))
 async def cb_priority_daily(call: CallbackQuery, state: FSMContext):
     """Обработчик выбора приоритета для /daily"""
     if not call.message:
@@ -485,6 +494,11 @@ async def daily_time(message: Message, state: FSMContext):
     hour, minute = t
     time_str = f"{hour:02d}:{minute:02d}"
 
+    claimed = await claim_final_step(state, NewDaily.time)
+    if claimed is None:
+        return  # повторная отправка — задача уже создаётся/создана
+    container_id = container_id_from(claimed) or message.message_id
+
     task_id = await db.create_task(
         chat_id=message.chat.id,
         title=title,
@@ -509,10 +523,6 @@ async def daily_time(message: Message, state: FSMContext):
             "one_shot": False,
         }
         _scheduler.add_task_schedule(schedule)
-
-    container_id = await _get_daily_container_id(state) or message.message_id
-
-    await state.clear()
 
     success_text = _daily_success_text(title, text, category, priority, time_str)
     success_kb = get_daily_result_keyboard()
@@ -768,6 +778,9 @@ async def morning_text(message: Message, state: FSMContext):
             pass
         return
 
+    if await reject_too_long(message, user_text):
+        return
+
     await state.update_data(text=user_text)
     await state.set_state(NewMorning.time)
 
@@ -823,7 +836,7 @@ async def morning_time(message: Message, state: FSMContext):
         pass
 
 
-@router.callback_query(F.data.startswith("morning_day:"))
+@router.callback_query(NewMorning.time, F.data.startswith("morning_day:"))
 async def cb_morning_day(call: CallbackQuery, state: FSMContext):
     if not call.message:
         await call.answer("Сообщение было удалено. Начни заново через /morning", show_alert=True)
@@ -882,7 +895,7 @@ async def cb_close_morning(call: CallbackQuery):
     await call.answer("Закрыто")
 
 
-@router.callback_query(F.data.startswith("morning_pri:"))
+@router.callback_query(NewMorning.priority, F.data.startswith("morning_pri:"))
 async def cb_morning_priority(call: CallbackQuery, state: FSMContext):
     if not call.message:
         await call.answer("Сообщение было удалено.", show_alert=True)
@@ -917,6 +930,12 @@ async def cb_morning_priority(call: CallbackQuery, state: FSMContext):
     # «Сегодня», а сводка уже прошла — без напоминания, задача только в планах
     reminder = fire_at > now
 
+    claimed = await claim_final_step(state, NewMorning.priority)
+    if claimed is None:
+        await call.answer("Задача уже создана 😌")
+        return
+    container_id = container_id_from(claimed) or call.message.message_id
+
     task_id = await db.create_task(
         chat_id=chat_id,
         title=task_text,
@@ -949,10 +968,6 @@ async def cb_morning_priority(call: CallbackQuery, state: FSMContext):
             }
             _scheduler.add_task_schedule(schedule)
 
-    container_id = await _get_morning_container_id(state) or call.message.message_id
-
-    await state.clear()
-
     success_text = _morning_success_text(task_text, day, reminder, priority)
     success_kb = get_morning_result_keyboard()
 
@@ -984,3 +999,22 @@ async def _cancel(message: Message, state: FSMContext):
         "🙄Ладно, забудем.🥱",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=_make_nav_keyboard())
     )
+
+
+# ──────────────────────────────────────────────────────────
+# Кнопки мастеров, нажатые не на своём шаге
+# ──────────────────────────────────────────────────────────
+# Хендлеры выше срабатывают только на своём шаге своего мастера. Сюда попадают
+# нажатия на кнопки из старых сообщений (прошлый шаг, другой мастер, уже
+# созданная задача). Стоит в daily.py, потому что роутер daily подключён
+# после weekly и monthly — иначе перехватил бы их кнопки раньше времени.
+
+_WIZARD_BUTTON_RE = (
+    r"^(daily_cat|daily_pri|morning_day|morning_pri|week_cat|week_pri|week_day"
+    r"|month_cat|month_pri|month_mode):|^(week_days_next|monthly_mode_day|monthly_mode_date)$"
+)
+
+
+@router.callback_query(F.data.regexp(_WIZARD_BUTTON_RE))
+async def cb_stale_wizard_button(call: CallbackQuery):
+    await call.answer("Это кнопка из старого меню — она уже не действует 🙂", show_alert=True)

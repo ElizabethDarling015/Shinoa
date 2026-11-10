@@ -3,6 +3,7 @@
 """
 
 import pytz
+from apscheduler.triggers.combining import OrTrigger
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
 from apscheduler.triggers.interval import IntervalTrigger
@@ -41,19 +42,15 @@ def make_trigger(schedule: dict, timezone: str = "Europe/Moscow"):
         )
 
     elif task_type == "monthly_day":
-        # Каждый месяц в day_of_month-е число
-        day = schedule.get("day_of_month", 1)
-        return CronTrigger(day=day, hour=hour, minute=minute, timezone=tz)
+        # Каждый месяц в day_of_month-е число (в коротких месяцах — в последний день)
+        day = int(schedule.get("day_of_month") or 1)
+        return _day_of_month_trigger(day, range(1, 13), hour, minute, tz)
 
     elif task_type == "monthly_date":
-        # Раз в год: конкретный день + месяц
-        day = schedule.get("day_of_month", 1)
-        month = schedule.get("month", 1)
-        return CronTrigger(
-            month=month, day=day,
-            hour=hour, minute=minute,
-            timezone=tz,
-        )
+        # Раз в год: конкретный день + месяц (29.02 в обычный год — 28.02)
+        day = int(schedule.get("day_of_month") or 1)
+        month = int(schedule.get("month") or 1)
+        return _day_of_month_trigger(day, [month], hour, minute, tz)
 
     elif task_type == "morning":
         # Одноразовое: на следующий день ПОСЛЕ СОЗДАНИЯ задачи в заданное время.
@@ -81,6 +78,48 @@ def make_trigger(schedule: dict, timezone: str = "Europe/Moscow"):
 
     # Fallback — каждый день
     return CronTrigger(hour=hour, minute=minute, timezone=tz)
+
+
+# Минимальное число дней в месяце (февраль — 28: високосный год учитывает day="last")
+MIN_DAYS_IN_MONTH = {1: 31, 2: 28, 3: 31, 4: 30, 5: 31, 6: 30,
+                     7: 31, 8: 31, 9: 30, 10: 31, 11: 30, 12: 31}
+
+
+def _day_of_month_trigger(day: int, months, hour: int, minute: int, tz):
+    """
+    Триггер «day-го числа указанных месяцев», а там, где такого числа нет, —
+    в последний день месяца. Ровно одно срабатывание в каждый месяц из months.
+
+    Пример: 31-е → 31.01, 28/29.02, 31.03, 30.04 …; 29.02 → 29.02 в високосный
+    год и 28.02 в обычный.
+    """
+    months = list(months)
+    full = [m for m in months if MIN_DAYS_IN_MONTH[m] >= day]
+    short = [m for m in months if MIN_DAYS_IN_MONTH[m] < day]
+
+    def cron(month_list, day_expr):
+        return CronTrigger(
+            month=",".join(str(m) for m in month_list),
+            day=day_expr, hour=hour, minute=minute, timezone=tz,
+        )
+
+    triggers = []
+    if full:
+        triggers.append(cron(full, day))
+    if short:
+        triggers.append(cron(short, "last"))
+    return triggers[0] if len(triggers) == 1 else OrTrigger(triggers)
+
+
+def effective_day(year: int, month: int, day: int) -> int:
+    """Число, на которое реально придётся напоминание в этом месяце (не больше последнего дня)."""
+    import calendar
+    return min(day, calendar.monthrange(year, month)[1])
+
+
+def max_day_in_month(month: int) -> int:
+    """Наибольшее допустимое число месяца при вводе даты (февраль — 29)."""
+    return 29 if month == 2 else MIN_DAYS_IN_MONTH[month]
 
 
 def _convert_days(days_str: str | None) -> str | None:

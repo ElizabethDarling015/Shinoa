@@ -18,7 +18,7 @@ from config import DEFAULT_TIMEZONE
 from database.connection import run_migrations, backup_database
 from database.schedules import get_all_active_schedules, deactivate_schedule
 from database.habits import get_all_active_habits
-from scheduler.triggers import make_trigger
+from scheduler.triggers import make_trigger, effective_day
 from scheduler.sender import send_reminder, send_yearly_pre_reminder
 from scheduler.catchup import find_missed
 from scheduler.digest import send_digest
@@ -320,33 +320,16 @@ class ReminderScheduler:
         """
         Возвращает ближайшую будущую дату годового напоминания.
         Например, если сейчас 2026 год и дата уже прошла, вернёт 2027 год.
+
+        Правило то же, что у основного триггера: если такого числа в месяце
+        нет (29.02 в обычный год), берётся последний день месяца.
         """
-        year = now.year
-
-        # Проверяем текущий год и несколько следующих.
-        # Запас нужен, например, для 29 февраля.
-        for _ in range(12):
-            try:
-                candidate = tz.localize(
-                    datetime(
-                        year,
-                        month,
-                        day,
-                        hour,
-                        minute,
-                        second=0,
-                        microsecond=0,
-                    )
-                )
-
-                if candidate > now:
-                    return candidate
-
-            except ValueError:
-                # Например, 30 февраля или 29 февраля в невисокосный год.
-                pass
-
-            year += 1
+        for year in (now.year, now.year + 1):
+            candidate = tz.localize(
+                datetime(year, month, effective_day(year, month, day), hour, minute)
+            )
+            if candidate > now:
+                return candidate
 
         return None
 

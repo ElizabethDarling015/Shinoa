@@ -20,6 +20,9 @@ from handlers.common import (
     get_days_inline,
     parse_time,
     days_to_str,
+    claim_final_step,
+    container_id_from,
+    reject_too_long,
 )
 
 logger = logging.getLogger(__name__)
@@ -270,6 +273,9 @@ async def step_title(message: Message, state: FSMContext):
             pass
         return
 
+    if await reject_too_long(message, user_text):
+        return
+
     await state.update_data(title=user_text)
     await state.set_state(NewWeek.text)
 
@@ -315,6 +321,9 @@ async def step_text(message: Message, state: FSMContext):
         )
         return
 
+    if await reject_too_long(message, user_text, used=len(title or "")):
+        return
+
     await state.update_data(text=user_text)
     await state.set_state(NewWeek.category)
 
@@ -333,7 +342,7 @@ async def step_text(message: Message, state: FSMContext):
         pass
 
 
-@router.callback_query(F.data.startswith("week_cat:"))
+@router.callback_query(NewWeek.category, F.data.startswith("week_cat:"))
 async def cb_category(call: CallbackQuery, state: FSMContext):
     """Обработчик выбора категории для /week"""
     if not call.message:
@@ -370,7 +379,7 @@ async def cb_category(call: CallbackQuery, state: FSMContext):
     )
 
 
-@router.callback_query(F.data.startswith("week_pri:"))
+@router.callback_query(NewWeek.priority, F.data.startswith("week_pri:"))
 async def cb_priority(call: CallbackQuery, state: FSMContext):
     if not call.message:
         await call.answer("Сообщение было удалено. Начни заново через /week", show_alert=True)
@@ -409,7 +418,7 @@ async def cb_priority(call: CallbackQuery, state: FSMContext):
     )
 
 
-@router.callback_query(F.data.startswith("week_day:"))
+@router.callback_query(NewWeek.days, F.data.startswith("week_day:"))
 async def cb_day_toggle(call: CallbackQuery, state: FSMContext):
     data = await state.get_data()
     if not data.get("title"):
@@ -442,7 +451,7 @@ async def cb_day_toggle(call: CallbackQuery, state: FSMContext):
     await call.answer()
 
 
-@router.callback_query(F.data == "week_days_next")
+@router.callback_query(NewWeek.days, F.data == "week_days_next")
 async def cb_days_next(call: CallbackQuery, state: FSMContext):
     data = await state.get_data()
     if not data.get("title") or not data.get("priority"):
@@ -528,6 +537,11 @@ async def step_time(message: Message, state: FSMContext):
     time_str = f"{hour:02d}:{minute:02d}"
     days: list[int] = data.get("selected_days", [])
 
+    claimed = await claim_final_step(state, NewWeek.time)
+    if claimed is None:
+        return  # повторная отправка — задача уже создаётся/создана
+    container_id = container_id_from(claimed) or message.message_id
+
     task_id = await db.create_task(
         chat_id=message.chat.id,
         title=title,
@@ -558,10 +572,6 @@ async def step_time(message: Message, state: FSMContext):
             "one_shot": False,
         }
         _scheduler.add_task_schedule(schedule)
-
-    container_id = await _get_week_container_id(state) or message.message_id
-
-    await state.clear()
 
     success_text = _week_success_text(title, text, category, priority, days, time_str)
     success_kb = get_week_result_keyboard()
