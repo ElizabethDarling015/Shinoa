@@ -15,6 +15,7 @@ callback_data-префиксы:
   mon:del:<user_id> (удалить из списка).
 """
 import logging
+from html import escape
 import asyncio
 
 from aiogram import Bot, Router, F
@@ -73,10 +74,7 @@ def _kb_main() -> InlineKeyboardMarkup:
         )])
     else:
         # Авторизован — можно включать/выключать мониторинг и управлять списком.
-        rows.append([InlineKeyboardButton(
-            text="➕ Добавить в наблюдение",
-            callback_data="mon:add",
-        )])
+        # Добавление — внутри «Списка наблюдения».
         rows.append([InlineKeyboardButton(
             text="📋 Список наблюдения",
             callback_data="mon:list",
@@ -114,7 +112,7 @@ def _kb_auth_code() -> InlineKeyboardMarkup:
 def _kb_add() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="❌ Отмена", callback_data="mon:add_cancel")],
-        [InlineKeyboardButton(text="⬅️ Назад", callback_data="mon:menu"),
+        [InlineKeyboardButton(text="⬅️ Назад", callback_data="mon:list"),
          InlineKeyboardButton(text="🏠 На главную", callback_data="start_main")],
     ])
 
@@ -173,10 +171,11 @@ async def _edit(bot: Bot, chat_id: int, message_id: int,
 
 
 def _toggle_button(enabled: bool) -> InlineKeyboardButton:
+    """Кнопка-переключатель: показывает текущее состояние, нажатие меняет его."""
     if enabled:
-        return InlineKeyboardButton(text="🔴 Выключить мониторинг",
+        return InlineKeyboardButton(text="🟢 Мониторинг включён",
                                     callback_data="mon:toggle:off")
-    return InlineKeyboardButton(text="🟢 Включить мониторинг",
+    return InlineKeyboardButton(text="🔴 Мониторинг выключен",
                                 callback_data="mon:toggle:on")
 
 
@@ -200,9 +199,6 @@ async def cb_menu(call: CallbackQuery, state: FSMContext):
         enabled = await storage.is_monitoring_enabled()
         watched = await storage.get_all_watched()
         text += f"\n📋 В списке: <b>{len(watched)}</b> пользователь(ей)."
-        text += "\nСтатус мониторинга: " + (
-            "🟢 включён" if enabled else "⚫ выключен"
-        )
         # Вставим кнопку вкл/выкл ПЕРЕД кнопками навигации
         kb.inline_keyboard.insert(0, [_toggle_button(enabled)])
 
@@ -462,11 +458,8 @@ async def _refresh_main(bot: Bot, chat_id: int, message_id: int):
     """
     enabled = await storage.is_monitoring_enabled()
     watched = await storage.get_all_watched()
-    text = HEADER + "✅ Telethon подключён.\n\n"
-    text += f"📋 В списке: <b>{len(watched)}</b> пользователь(ей).\n"
-    text += "Статус мониторинга: " + (
-        "🟢 включён" if enabled else "⚫ выключен"
-    )
+    text = HEADER + "✅ Telethon подключён."
+    text += f"\n📋 В списке: <b>{len(watched)}</b> пользователь(ей)."
     kb = _kb_main()
     kb.inline_keyboard.insert(0, [_toggle_button(enabled)])
     await _edit(bot, chat_id, message_id, text, kb)
@@ -532,12 +525,10 @@ async def on_target(message: Message, state: FSMContext):
         user_id = int(target)
         await storage.add_watched(user_id)
         await state.clear()
-        await _edit(
+        await _render_list(
             message.bot, message.chat.id, container_id,
-            HEADER + f"✅ Добавлен пользователь с ID <code>{user_id}</code>.",
-            _kb_main(),
+            notice=f"✅ Добавлен пользователь с ID <code>{user_id}</code>.",
         )
-        await _refresh_main(message.bot, message.chat.id, container_id)
         return
 
     # Username — резолвим через Telethon, чтобы получить актуальное имя.
@@ -545,7 +536,7 @@ async def on_target(message: Message, state: FSMContext):
         await _edit(
             message.bot, message.chat.id, container_id,
             HEADER + "❌ Telethon-клиент не запущен.",
-            _kb_main(),
+            _kb_add(),
         )
         return
 
@@ -554,7 +545,7 @@ async def on_target(message: Message, state: FSMContext):
     except Exception as e:
         await _edit(
             message.bot, message.chat.id, container_id,
-            HEADER + f"❌ Не удалось найти @{target}: {e}",
+            HEADER + f"❌ Не удалось найти @{escape(target)}: {escape(str(e))}",
             _kb_add(),
         )
         return
@@ -571,12 +562,10 @@ async def on_target(message: Message, state: FSMContext):
     ])) or target
 
     await state.clear()
-    await _edit(
+    await _render_list(
         message.bot, message.chat.id, container_id,
-        HEADER + f"✅ Добавлен <b>{name}</b>\n@{target} (id={entity.id})",
-        _kb_main(),
+        notice=f"✅ Добавлен <b>{escape(name)}</b> @{escape(target)} (id={entity.id})",
     )
-    await _refresh_main(message.bot, message.chat.id, container_id)
 
 
 @router.callback_query(F.data == "mon:add_cancel")
@@ -586,12 +575,55 @@ async def cb_add_cancel(call: CallbackQuery, state: FSMContext):
         return
     await call.answer()
     await state.clear()
-    await cb_menu(call, state)
+    await _render_list(call.bot, call.message.chat.id, call.message.message_id)
 
 
 # ────────────────────────────────────────────────────────────────────
 # Список наблюдения
 # ────────────────────────────────────────────────────────────────────
+
+async def _render_list(bot: Bot, chat_id: int, message_id: int, notice: str = ""):
+    """
+    Экран «Список наблюдения»:
+      ➕ Добавить в наблюдение
+      🗑 <человек>            — по кнопке на каждого, нажатие удаляет
+      ⬅️ Назад | 🏠 На главную
+    """
+    watched = await storage.get_all_watched()
+
+    lines = [HEADER + "📋 <b>Список наблюдения</b>"]
+    if notice:
+        lines.append(notice)
+    lines.append("")
+
+    kb_rows: list[list[InlineKeyboardButton]] = [[InlineKeyboardButton(
+        text="➕ Добавить в наблюдение", callback_data="mon:add",
+    )]]
+
+    if not watched:
+        lines.append("Пока никого. Нажми «➕ Добавить в наблюдение».")
+    else:
+        for r in watched:
+            name = " ".join(filter(None, [
+                r.get("first_name"), r.get("last_name")
+            ])) or f"user_{r['user_id']}"
+            uname = f" @{escape(r['username'])}" if r.get("username") else ""
+            state_emoji = "🟢" if r["was_online"] else "⚫"
+            lines.append(f"{state_emoji} <code>{r['user_id']}</code>{uname} — {escape(name)}")
+            kb_rows.append([InlineKeyboardButton(
+                text=f"🗑 {name[:30]} (id={r['user_id']})",
+                callback_data=f"mon:del:{r['user_id']}",
+            )])
+        lines.append("\n<i>Нажми на человека, чтобы убрать его из наблюдения.</i>")
+
+    kb_rows.append([
+        InlineKeyboardButton(text="⬅️ Назад", callback_data="mon:menu"),
+        InlineKeyboardButton(text="🏠 На главную", callback_data="start_main"),
+    ])
+
+    await _edit(bot, chat_id, message_id, "\n".join(lines),
+                InlineKeyboardMarkup(inline_keyboard=kb_rows))
+
 
 @router.callback_query(F.data == "mon:list")
 async def cb_list(call: CallbackQuery, state: FSMContext):
@@ -599,41 +631,8 @@ async def cb_list(call: CallbackQuery, state: FSMContext):
         await call.answer()
         return
     await call.answer()
-
-    watched = await storage.get_all_watched()
-    if not watched:
-        await _edit(
-            call.bot, call.message.chat.id, call.message.message_id,
-            HEADER + "📋 Список наблюдения пуст.\n\n"
-                     "Добавь через «➕ Добавить в наблюдение».",
-            _kb_main(),
-        )
-        return
-
-    lines = [HEADER + "📋 Список наблюдения:\n"]
-    kb_rows: list[list[InlineKeyboardButton]] = []
-    for r in watched:
-        name = " ".join(filter(None, [
-            r.get("first_name"), r.get("last_name")
-        ])) or f"user_{r['user_id']}"
-        uname = f" @{r['username']}" if r.get("username") else ""
-        state_emoji = "🟢" if r["was_online"] else "⚫"
-        lines.append(f"{state_emoji} <code>{r['user_id']}</code>{uname} — {name}")
-        kb_rows.append([InlineKeyboardButton(
-            text=f"🗑 {name[:30]} (id={r['user_id']})",
-            callback_data=f"mon:del:{r['user_id']}",
-        )])
-
-    kb_rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="mon:menu")])
-    kb_rows.append([
-        InlineKeyboardButton(text="🏠 На главную", callback_data="start_main"),
-    ])
-
-    await _edit(
-        call.bot, call.message.chat.id, call.message.message_id,
-        "\n".join(lines),
-        InlineKeyboardMarkup(inline_keyboard=kb_rows),
-    )
+    await state.clear()
+    await _render_list(call.bot, call.message.chat.id, call.message.message_id)
 
 
 @router.callback_query(F.data.startswith("mon:del:"))
@@ -641,12 +640,11 @@ async def cb_del(call: CallbackQuery, state: FSMContext):
     if not _is_admin(call.from_user.id):
         await call.answer()
         return
-    await call.answer()
 
     user_id = int(call.data.split(":")[-1])
     await storage.remove_watched(user_id)
-    # Перерисовываем список.
-    await cb_list(call, state)
+    await call.answer("Убрано из наблюдения")
+    await _render_list(call.bot, call.message.chat.id, call.message.message_id)
 
 
 @router.callback_query(F.data == "mon:close_notify")
