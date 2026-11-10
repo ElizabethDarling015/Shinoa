@@ -9,6 +9,11 @@ from datetime import datetime, timedelta
 
 logger = logging.getLogger(__name__)
 
+# Без таймаута aiohttp ждёт до 5 минут: при сбое сети ручная сводка
+# «висела» на «Собираю сводку...» больше минуты. Погода — необязательный
+# блок, поэтому лучше быстро сдаться и показать сводку без неё.
+_TIMEOUT = aiohttp.ClientTimeout(total=10, connect=5)
+
 # Словарь для красивых эмодзи погоды (на основе кодов OWM)
 WEATHER_EMOJI = {
     "Clear": "☀️",
@@ -36,7 +41,7 @@ async def get_weather(city: str, api_key: str) -> str | None:
     connector = aiohttp.TCPConnector(ssl=_SSL_CONTEXT)
     
     try:
-        async with aiohttp.ClientSession(connector=connector) as session:
+        async with aiohttp.ClientSession(connector=connector, timeout=_TIMEOUT) as session:
             # 1. Получаем текущую погоду
             current_url = f"https://api.openweathermap.org/data/2.5/weather?q={city}&appid={api_key}&units=metric&lang=ru"
             async with session.get(current_url) as resp:
