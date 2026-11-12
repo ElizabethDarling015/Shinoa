@@ -36,6 +36,7 @@ from aiogram.exceptions import TelegramBadRequest
 from services.service_registry import get_service, list_services
 from services import service_manager as mgr
 from services import proxy_pairs
+from services import service_updater
 from services.proxy_tools import check_proxy
 
 logger = logging.getLogger(__name__)
@@ -854,10 +855,115 @@ def _settings_hub_keyboard(service_id: str, cfg: dict) -> InlineKeyboardMarkup:
         InlineKeyboardButton(text="🗑 Удалить репорты/логи", callback_data=f"svc_delete_rl_ask:{service_id}"),
     ])
     rows.append([
+        InlineKeyboardButton(text="🔄 Обновить", callback_data=f"svc_update_check:{service_id}"),
+        # Заглушка — чтобы ряд был из двух кнопок; место под следующую функцию.
+        InlineKeyboardButton(text="🚧 Скоро", callback_data="svc_noop"),
+    ])
+    rows.append([
         InlineKeyboardButton(text="⬅️ Назад", callback_data=f"svc_open:{service_id}"),
         InlineKeyboardButton(text="🏠 В главное меню", callback_data="start_main"),
     ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.callback_query(F.data == "svc_noop")
+async def cb_svc_noop(call: CallbackQuery):
+    await call.answer("🚧 Здесь пока ничего нет", show_alert=False)
+
+
+def _active_threads(service_id: str) -> int:
+    return sum(1 for rid in mgr.list_runs(service_id) if mgr.is_running(service_id, rid))
+
+
+def _update_back_keyboard(service_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="⬅️ В настройки", callback_data=f"svc_settings:{service_id}"),
+        InlineKeyboardButton(text="🏠 В главное меню", callback_data="start_main"),
+    ]])
+
+
+@router.callback_query(F.data.startswith("svc_update_check:"))
+async def cb_svc_update_check(call: CallbackQuery):
+    """Шаг 1: git fetch и показать, что придёт. Само обновление — только по второй кнопке."""
+    service_id = call.data.split(":", 1)[1]
+    cfg = get_service(service_id)
+    if not cfg:
+        await call.answer("Сервис не найден", show_alert=True)
+        return
+    await call.answer("Проверяю обновления…")
+    as_caption = bool(call.message.document)
+    _set_view(call.message.chat.id, call.message.message_id, "card", service_id)
+    chk = await service_updater.check(cfg.get("cwd"))
+    title = html.escape(cfg["title"])
+    if not chk.ok:
+        text = f"{title} — обновление\n\n‼️ {html.escape(chk.error)}"
+        await _edit_card(call.message.bot, call.message.chat.id, call.message.message_id,
+                         text, _update_back_keyboard(service_id), as_caption)
+        return
+
+    lines = [f"{title} — обновление", "",
+             f"Сейчас: <code>{html.escape(chk.head)}</code> {html.escape(chk.head_subject or '')}",
+             f"Источник: <code>{html.escape(chk.upstream)}</code>"]
+    can_update = False
+    if chk.dirty:
+        lines += ["", "‼️ В папке сервиса есть несохранённые правки — обновление не запущу:",
+                  *[f"• <code>{html.escape(f)}</code>" for f in chk.dirty[:10]]]
+    elif chk.ahead:
+        lines += ["", f"‼️ Локально {chk.ahead} коммит(ов), которых нет на сервере — сначала запушь их."]
+    elif not chk.behind:
+        lines += ["", "✅ Уже последняя версия."]
+    else:
+        can_update = True
+        lines += ["", f"Доступно коммитов: {chk.behind}"]
+        lines += [f"• <code>{html.escape(c[:7])}</code> {html.escape(c[8:][:90])}" for c in chk.incoming[:10]]
+        if len(chk.incoming) > 10:
+            lines.append(f"…и ещё {len(chk.incoming) - 10}")
+        active = _active_threads(service_id)
+        if active:
+            lines += ["", f"ℹ️ Сейчас работает потоков: {active}. Они доработают на текущей версии, "
+                          f"новая будет у потоков, запущенных после обновления."]
+        lines += ["", "После обновления прогоню тесты; если упадут — сам откачу на текущую версию."]
+
+    rows = []
+    if can_update:
+        rows.append([InlineKeyboardButton(text="✅ Обновить", callback_data=f"svc_update_apply:{service_id}"),
+                     InlineKeyboardButton(text="Отмена", callback_data=f"svc_settings:{service_id}")])
+    rows += _update_back_keyboard(service_id).inline_keyboard
+    await _edit_card(call.message.bot, call.message.chat.id, call.message.message_id,
+                     "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows), as_caption)
+
+
+@router.callback_query(F.data.startswith("svc_update_apply:"))
+async def cb_svc_update_apply(call: CallbackQuery):
+    service_id = call.data.split(":", 1)[1]
+    cfg = get_service(service_id)
+    if not cfg:
+        await call.answer("Сервис не найден", show_alert=True)
+        return
+    await call.answer("Обновляю…")
+    as_caption = bool(call.message.document)
+    title = html.escape(cfg["title"])
+    await _edit_card(call.message.bot, call.message.chat.id, call.message.message_id,
+                     f"{title} — обновление\n\n⏳ Обновляю и прогоняю тесты…", None, as_caption)
+    res = await service_updater.apply(cfg.get("cwd"), cfg.get("python"))
+    if res.ok and res.old_head == res.new_head:
+        text = f"{title} — обновление\n\n✅ Уже последняя версия (<code>{html.escape(res.new_head or '?')}</code>)."
+    elif res.ok:
+        lines = [f"{title} — обновление", "",
+                 f"✅ Обновлено: <code>{html.escape(res.old_head)}</code> → <code>{html.escape(res.new_head)}</code>"]
+        lines += [f"• {html.escape(c[8:][:90])}" for c in res.commits[:10]]
+        if res.pip_ran:
+            lines.append("📦 Зависимости обновлены (requirements.txt)")
+        if res.tests:
+            lines.append(f"🧪 Тесты: {html.escape(res.tests)}")
+        text = "\n".join(lines)
+    else:
+        head = "↩️ Откатил на прежнюю версию" if res.rolled_back else "‼️ Не обновлено"
+        text = f"{title} — обновление\n\n{head}\n{html.escape(res.error or '')}"
+    logger.info(f"[update] {service_id}: ok={res.ok} {res.old_head}->{res.new_head} "
+                f"rolled_back={res.rolled_back} tests={res.tests} err={res.error}")
+    await _edit_card(call.message.bot, call.message.chat.id, call.message.message_id,
+                     text, _update_back_keyboard(service_id), as_caption)
 
 
 REPORTS_DIR = Path.home() / "Desktop" / "reports"  # то же самое, что вычисляет
