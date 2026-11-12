@@ -359,6 +359,8 @@ def get_test_mode(service_id: str) -> str:
     который парсер использует под текущую гипотезу, которую сейчас проверяем
     (см. Настройки → Режим тестирования) — изолированный "лабораторный" путь,
     ошибка в котором не может уронить настоящий сбор, только этот тестовый.
+    'api' — «Тест API»: без сбора, флаг --api-test (проверка запросов парсера
+    и кода сайта, отчёт отдельным сообщением).
     """
     return get_settings(service_id).get("test_mode", "standard")
 
@@ -404,6 +406,13 @@ def _build_command(service_id: str, cfg: dict, params: dict, status_file: Path,
         # включает в парсере изолированный "лабораторный" код для проверки
         # текущей гипотезы — см. main.py/collector.py, ветка diagnostic.
         cmd += ["--diagnostic"]
+
+    if params.get("api_test"):
+        # Режим тестирования "Тест API" — парсер не собирает, а только
+        # проверяет API и код сайта (main.py collect --api-test) и кладёт
+        # отчёт в result_text. --test выше остаётся: старый парсер без
+        # --api-test просто сделает обычный тест вместо ошибки.
+        cmd += ["--api-test"]
 
     if proxy:
         cmd += ["--proxy", proxy]

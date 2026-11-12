@@ -285,7 +285,7 @@ def _thread_label(service_id: str, run_id: int) -> str:
     dot = _status_dot(status, paused)
 
     if params.get("test"):
-        suffix = "test 🔬" if params.get("diagnostic") else "test"
+        suffix = "test 🔌" if params.get("api_test") else ("test 🔬" if params.get("diagnostic") else "test")
     elif params.get("start_at") and (status or {}).get("remaining_seconds") is None:
         suffix = _fmt_start_at_short(params["start_at"])
     else:
@@ -527,7 +527,8 @@ def _card_text(service_id: str, cfg: dict) -> str:
             elapsed = _fmt_duration((status or {}).get("elapsed_seconds"))
             remaining = _fmt_duration((status or {}).get("remaining_seconds"))
             if params.get("test"):
-                time_str = "тест 🔬" if params.get("diagnostic") else "тест"
+                time_str = ("тест API 🔌" if params.get("api_test")
+                            else ("тест 🔬" if params.get("diagnostic") else "тест"))
             elif params.get("start_at") and (status or {}).get("remaining_seconds") is None:
                 time_str = _fmt_start_at_short(params["start_at"])
             elif elapsed and remaining:
@@ -1164,18 +1165,30 @@ async def cb_svc_settings_pool(call: CallbackQuery):
 # Смысл сделать так: проверять гипотезы о работе сайта/ниши/парсинга через
 # уже существующую кнопку "Тест", не трогая основной сбор и не заводя для
 # каждой новой идеи отдельный UI — просто переписываем _run_diagnostics.
+# Третий режим — "Тест API" (флаг --api-test): без сбора, проверка запросов
+# парсера и кода сайта с рабочей сессией потока, отчёт отдельным сообщением.
 # ──────────────────────────────────────────────────────────
+
+TEST_MODES = {
+    "standard": "Стандартный",
+    "additional": "Дополнительный",
+    "api": "Тест API",
+}
+
 
 def _test_mode_text(service_id: str, cfg: dict) -> str:
     mode = mgr.get_test_mode(service_id)
-    mode_label = "Стандартный" if mode == "standard" else "Дополнительный"
+    mode_label = TEST_MODES.get(mode, TEST_MODES["standard"])
     return (
         f"{cfg['title']} — режим тестирования\n\n"
         f"Сейчас выбран: <b>{mode_label}</b>\n\n"
-        "🧪 <b>Стандартный</b> — обычный тестовый сбор на ~2 минуты, как обычно.\n\n"
+        "🧪 <b>Стандартный</b> — обычный тестовый сбор (от 40 сек до 3 мин) с проверкой API в начале.\n\n"
         "🔬 <b>Дополнительный</b> — та же длительность, но дополнительно запускает "
         "изолированный «лабораторный» код под текущую проверяемую гипотезу — "
-        "ошибка в нём не может сорвать ни этот тест, ни тем более настоящий сбор."
+        "ошибка в нём не может сорвать ни этот тест, ни тем более настоящий сбор.\n\n"
+        "🔌 <b>Тест API</b> — без сбора: проверяет запросы парсера и код сайта "
+        "(запросы GraphQL и пути REST в JS) с куками/прокси потока и присылает "
+        "подробный отчёт отдельным сообщением. Занимает до минуты."
     )
 
 
@@ -1189,6 +1202,10 @@ def _test_mode_keyboard(service_id: str, cfg: dict) -> InlineKeyboardMarkup:
         [InlineKeyboardButton(
             text=("✅ " if mode == "additional" else "⚪ ") + "Дополнительный",
             callback_data=f"svc_set_testmode:{service_id}:additional",
+        )],
+        [InlineKeyboardButton(
+            text=("✅ " if mode == "api" else "⚪ ") + "Тест API",
+            callback_data=f"svc_set_testmode:{service_id}:api",
         )],
         [
             InlineKeyboardButton(text="⬅️ В настройки", callback_data=f"svc_settings:{service_id}"),
@@ -1215,11 +1232,11 @@ async def cb_svc_settings_testmode(call: CallbackQuery):
 async def cb_svc_set_testmode(call: CallbackQuery):
     _, service_id, mode = call.data.split(":", 2)
     cfg = get_service(service_id)
-    if not cfg or mode not in ("standard", "additional"):
+    if not cfg or mode not in TEST_MODES:
         await call.answer("Некорректный режим", show_alert=True)
         return
     mgr.set_test_mode(service_id, mode)
-    await call.answer(f"Режим: {'Стандартный' if mode == 'standard' else 'Дополнительный'}")
+    await call.answer(f"Режим: {TEST_MODES[mode]}")
     as_caption = bool(call.message.document)
     await _edit_card(call.message.bot, call.message.chat.id, call.message.message_id,
                       _test_mode_text(service_id, cfg), _test_mode_keyboard(service_id, cfg), as_caption)
@@ -1623,13 +1640,16 @@ def _is_command(message: Message) -> bool:
 
 
 def _test_launch_params(service_id: str, url: str = None) -> dict:
-    """{"test": True} плюс "diagnostic": True, если в Настройках выбран
-    режим тестирования "Дополнительный" (см. mgr.get_test_mode)."""
+    """{"test": True} плюс "diagnostic": True для режима "Дополнительный"
+    или "api_test": True для режима "Тест API" (см. mgr.get_test_mode)."""
     params = {"test": True}
     if url is not None:
         params["url"] = url
-    if mgr.get_test_mode(service_id) == "additional":
+    mode = mgr.get_test_mode(service_id)
+    if mode == "additional":
         params["diagnostic"] = True
+    elif mode == "api":
+        params["api_test"] = True
     return params
 
 
