@@ -52,10 +52,10 @@ SERVICES = {
         "input_kind": "url_hours",
         "input_prompts": {
             "url": (
-                "🔗 Пришли ссылку на нишу Playerok (страница категории), например:\n"
+                "🔗 <b>Пришли ссылку на нишу Playerok (страница категории), например:</b>\n"
                 "<code>https://playerok.com/roblox/accounts</code>"
             ),
-            "hours": "⏱ На сколько часов запускаем сбор? Просто число, например <code>6</code>",
+            "hours": "⏱ <b>На сколько часов запускаем сбор?</b> Просто число, например <code>6</code>",
         },
         "use_proxy_pool": True,  # прокси+куки идут парами через пул (см. proxy_pairs.py,
                                   # service_manager.MAX_THREADS_PER_PAIR), а не как одиночные

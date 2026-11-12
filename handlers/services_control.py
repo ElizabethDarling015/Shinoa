@@ -825,7 +825,7 @@ async def cb_svc_logs(call: CallbackQuery):
 
 def _settings_text(cfg: dict, service_id: str) -> str:
     settings = mgr.get_settings(service_id)
-    lines = [f"{cfg['title']} — настройки", ""]
+    lines = [PARAMS_HEADER, ""]
     for field in cfg.get("settings", []):
         value = settings.get(field["key"])
         state_str = "задано ✅" if value else "не задано"
@@ -860,8 +860,33 @@ async def cb_svc_settings(call: CallbackQuery):
                       _settings_hub_text(cfg), _settings_hub_keyboard(service_id, cfg), as_caption)
 
 
+# Заголовки экранов настроек — как в Fixer: эмодзи + название жирным.
+SETTINGS_HEADER = "⚙️ <b>Настройки</b>"
+POOL_HEADER = "🔗 <b>Прокси/Куки</b>"
+TESTMODE_HEADER = "🧪 <b>Режим тестирования</b>"
+UPDATE_HEADER = "🔄 <b>Обновить</b>"
+PARAMS_HEADER = "🔧 <b>Параметры</b>"
+
+
 def _settings_hub_text(cfg: dict) -> str:
-    return f"{cfg['title']} — настройки\n\nВыбери раздел:"
+    """Экран «Настройки»: что делает каждая кнопка (порядок — как на клавиатуре)."""
+    lines = [SETTINGS_HEADER, ""]
+    if cfg.get("use_proxy_pool"):
+        lines.append("• 🔗 Прокси/Куки — пары «прокси + куки», через которые потоки ходят на сайт: "
+                     "добавить, проверить, удалить")
+    if cfg.get("settings"):
+        lines.append("• 🔧 Параметры — настройки для новых потоков сервиса")
+    lines += [
+        "• 🧪 Режим тестирования — что запускает кнопка «Тест»: стандартный тест, "
+        "дополнительный (с лабораторным кодом) или Тест API без сбора",
+        "• 📤 Выгрузить репорты/логи — прислать отчёты и логи сервиса архивами",
+        "• 🗑 Удалить репорты/логи — очистить отчёты и логи завершённых потоков "
+        "(логи идущих потоков не трогаются)",
+        "• 🔄 Обновить — скачать новую версию сервиса с GitHub, прогнать тесты и применить",
+        "• ⬅️ Назад — вернуться в меню сервиса",
+        "• 🏠 В главное меню — главное меню бота",
+    ]
+    return "\n".join(lines)
 
 
 def _settings_hub_keyboard(service_id: str, cfg: dict) -> InlineKeyboardMarkup:
@@ -922,12 +947,12 @@ async def cb_svc_update_check(call: CallbackQuery):
     chk = await service_updater.check(cfg.get("cwd"))
     title = html.escape(cfg["title"])
     if not chk.ok:
-        text = f"{title} — обновление\n\n‼️ {html.escape(chk.error)}"
+        text = f"{UPDATE_HEADER}\n\n‼️ {html.escape(chk.error)}"
         await _edit_card(call.message.bot, call.message.chat.id, call.message.message_id,
                          text, _update_back_keyboard(service_id), as_caption)
         return
 
-    lines = [f"{title} — обновление", "",
+    lines = [f"{UPDATE_HEADER}", "",
              f"Сейчас: <code>{html.escape(chk.head)}</code> {html.escape(chk.head_subject or '')}",
              f"Источник: <code>{html.escape(chk.upstream)}</code>"]
     can_update = False
@@ -970,12 +995,12 @@ async def cb_svc_update_apply(call: CallbackQuery):
     as_caption = bool(call.message.document)
     title = html.escape(cfg["title"])
     await _edit_card(call.message.bot, call.message.chat.id, call.message.message_id,
-                     f"{title} — обновление\n\n⏳ Обновляю и прогоняю тесты…", None, as_caption)
+                     f"{UPDATE_HEADER}\n\n⏳ Обновляю и прогоняю тесты…", None, as_caption)
     res = await service_updater.apply(cfg.get("cwd"), cfg.get("python"))
     if res.ok and res.old_head == res.new_head:
-        text = f"{title} — обновление\n\n✅ Уже последняя версия (<code>{html.escape(res.new_head or '?')}</code>)."
+        text = f"{UPDATE_HEADER}\n\n✅ Уже последняя версия (<code>{html.escape(res.new_head or '?')}</code>)."
     elif res.ok:
-        lines = [f"{title} — обновление", "",
+        lines = [f"{UPDATE_HEADER}", "",
                  f"✅ Обновлено: <code>{html.escape(res.old_head)}</code> → <code>{html.escape(res.new_head)}</code>"]
         lines += [f"• {html.escape(c[8:][:90])}" for c in res.commits[:10]]
         if res.pip_ran:
@@ -985,7 +1010,7 @@ async def cb_svc_update_apply(call: CallbackQuery):
         text = "\n".join(lines)
     else:
         head = "↩️ Откатил на прежнюю версию" if res.rolled_back else "‼️ Не обновлено"
-        text = f"{title} — обновление\n\n{head}\n{html.escape(res.error or '')}"
+        text = f"{UPDATE_HEADER}\n\n{head}\n{html.escape(res.error or '')}"
     logger.info(f"[update] {service_id}: ok={res.ok} {res.old_head}->{res.new_head} "
                 f"rolled_back={res.rolled_back} tests={res.tests} err={res.error}")
     await _edit_card(call.message.bot, call.message.chat.id, call.message.message_id,
@@ -1205,7 +1230,7 @@ def _test_mode_text(service_id: str, cfg: dict) -> str:
     mode = mgr.get_test_mode(service_id)
     mode_label = TEST_MODES.get(mode, TEST_MODES["standard"])
     return (
-        f"{cfg['title']} — режим тестирования\n\n"
+        f"{TESTMODE_HEADER}\n\n"
         f"Сейчас выбран: <b>{mode_label}</b>\n\n"
         "🧪 <b>Стандартный</b> — обычный тестовый сбор (от 40 сек до 3 мин) с проверкой API в начале.\n\n"
         "🔬 <b>Дополнительный</b> — та же длительность, но дополнительно запускает "
@@ -1336,7 +1361,7 @@ async def step_setting_value(message: Message, state: FSMContext):
 
 def _pool_text(service_id: str, cfg: dict) -> str:
     pairs = proxy_pairs.get_pairs(service_id)
-    lines = [f"{cfg['title']} — прокси/куки", ""]
+    lines = [POOL_HEADER, ""]
     if not pairs:
         lines.append("Пока не добавлено ни одной пары — новые потоки идут напрямую, без прокси.")
     else:
