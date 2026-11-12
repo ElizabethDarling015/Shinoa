@@ -615,12 +615,17 @@ def _thread_text(service_id: str, cfg: dict, run_id: int) -> str:
         # _fmt_duration (он даёт только целые минуты — на диапазоне 40-179 сек
         # это всего 3 разных значения, теряя как раз ту точность, ради которой
         # длительность и рандомизировалась).
+        # Тест API длительности не имеет — сбора нет, только проверки.
         total_seconds = (status or {}).get("total_seconds")
-        if total_seconds is not None:
-            mm, ss = divmod(round(total_seconds), 60)
-            lines.append(f"Режим: тест (~{mm}:{ss:02d})")
+        if params.get("api_test"):
+            lines.append("<b>Режим</b>: Тест API")
         else:
-            lines.append("Режим: тест")
+            kind = "Дополнительный тест" if params.get("diagnostic") else "Тест"
+            if total_seconds is not None:
+                mm, ss = divmod(round(total_seconds), 60)
+                lines.append(f"<b>Режим</b>: {kind} (~{mm}:{ss:02d})")
+            else:
+                lines.append(f"<b>Режим</b>: {kind}")
     else:
         remaining = _fmt_duration((status or {}).get("remaining_seconds"))
         total = _fmt_duration((status or {}).get("total_seconds"))
