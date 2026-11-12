@@ -857,7 +857,7 @@ def _settings_hub_keyboard(service_id: str, cfg: dict) -> InlineKeyboardMarkup:
     rows.append([
         InlineKeyboardButton(text="🔄 Обновить", callback_data=f"svc_update_check:{service_id}"),
         # Заглушка — чтобы ряд был из двух кнопок; место под следующую функцию.
-        InlineKeyboardButton(text="🚧 Скоро", callback_data="svc_noop"),
+        InlineKeyboardButton(text="➖", callback_data="svc_noop"),
     ])
     rows.append([
         InlineKeyboardButton(text="⬅️ Назад", callback_data=f"svc_open:{service_id}"),
@@ -868,7 +868,7 @@ def _settings_hub_keyboard(service_id: str, cfg: dict) -> InlineKeyboardMarkup:
 
 @router.callback_query(F.data == "svc_noop")
 async def cb_svc_noop(call: CallbackQuery):
-    await call.answer("🚧 Здесь пока ничего нет", show_alert=False)
+    await call.answer()  # просто гасим «часики» на кнопке, без всплывающего текста
 
 
 def _active_threads(service_id: str) -> int:
