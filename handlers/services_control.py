@@ -298,7 +298,10 @@ def _thread_label(service_id: str, run_id: int) -> str:
     return f"{label} ({suffix})" if suffix else label
 
 
-_LEVEL_EMOJI = {"WARNING": "⚠️", "ERROR": "‼️", "CRITICAL": "🚫"}
+_LEVEL_EMOJI = {"WARNING": "⚠️", "ERROR": "‼️", "CRITICAL": "🚫",
+                # находки проверки API — только у тестового потока Playerok Parser:
+                # 🟨 изменение, 🟥 поломка. ⚠️/‼️/🚫 остаются за самим сбором.
+                "API_WARNING": "🟨", "API_ERROR": "🟥"}
 _EVENTS_MAX_LINES = 30      # см. обсуждение: "последние 30, если влезут"
 _EVENTS_CHAR_BUDGET = 3500  # с запасом от лимита Telegram в 4096 на всё сообщение
 
@@ -327,18 +330,34 @@ def _counts_from_status(status: dict | None) -> tuple[int, int, int]:
     )
 
 
-def _counts_line(status: dict | None, force: bool = False) -> str | None:
+def _api_counts_part(status: dict | None, show: bool) -> str:
+    """ " · API 🟨:N 🟥:M" для тестового потока (show=True) или если находки API есть
+    (старые парсеры этих полей не пишут — тогда пусто)."""
+    status = status or {}
+    aw, ae = status.get("api_warn_count"), status.get("api_error_count")
+    if aw is None and ae is None:
+        return ""
+    aw, ae = aw or 0, ae or 0
+    if not show and aw == 0 and ae == 0:
+        return ""
+    return f" · API {_LEVEL_EMOJI['API_WARNING']}:{aw} {_LEVEL_EMOJI['API_ERROR']}:{ae}"
+
+
+def _counts_line(status: dict | None, force: bool = False, is_test: bool = False) -> str | None:
     """
-    Строка вида "⚠️:5 ‼️:1 🚫:0". По умолчанию (force=False) — None (строка
+    Строка вида "⚠️:5 ‼️:1 🚫:0" (у тестового потока ещё " · API 🟨:N 🟥:M" —
+    находки проверки API, отдельно от сбора). По умолчанию (force=False) — None (строка
     не рисуется вообще), пока хотя бы один счётчик не станет положительным —
     именно это "по умолчанию скрыты" из обсуждения. force=True — для
     итогового уведомления по завершении потока, где строка нужна ВСЕГДА,
     даже по нулям (чтобы можно было безусловно ожидать её в тексте).
     """
     warn, err, crit = _counts_from_status(status)
-    if not force and warn == 0 and err == 0 and crit == 0:
+    api_part = _api_counts_part(status, show=force and is_test)
+    if not force and warn == 0 and err == 0 and crit == 0 and not api_part:
         return None
-    return f"{_LEVEL_EMOJI['WARNING']}:{warn} {_LEVEL_EMOJI['ERROR']}:{err} {_LEVEL_EMOJI['CRITICAL']}:{crit}"
+    return (f"{_LEVEL_EMOJI['WARNING']}:{warn} {_LEVEL_EMOJI['ERROR']}:{err} "
+            f"{_LEVEL_EMOJI['CRITICAL']}:{crit}{api_part}")
 
 
 def _read_last_events(events_path: Path) -> tuple[list[str], int]:
@@ -393,7 +412,8 @@ def _events_text(service_id: str, run_id: int, cfg: dict) -> str:
     warn, err, crit = _counts_from_status(status)
     header = (f"<b>{html.escape(cfg['title'])} — {html.escape(str(title))}</b>\n"
               f"Всего: {_LEVEL_EMOJI['WARNING']}:{warn} {_LEVEL_EMOJI['ERROR']}:{err} "
-              f"{_LEVEL_EMOJI['CRITICAL']}:{crit}")
+              f"{_LEVEL_EMOJI['CRITICAL']}:{crit}"
+              f"{_api_counts_part(status, show=bool((mgr.get_params(service_id, run_id) or {}).get('test')))}")
 
     if not lines:
         return f"{header}\n\nПока нет ни одного warning/error/critical — всё чисто."
@@ -537,7 +557,7 @@ def _card_text(service_id: str, cfg: dict) -> str:
                 time_str = "старт"
 
             head = f"{dot} <b>{i}. {html.escape(str(title))}</b>. ({time_str}). {percent_str}"
-            counts_line = _counts_line(status)
+            counts_line = _counts_line(status, is_test=bool(params.get("test")))
             block_lines = [head] + _run_settings_lines(service_id, rid, cfg)
             if counts_line:
                 block_lines.append(counts_line)
@@ -637,7 +657,7 @@ def _thread_text(service_id: str, cfg: dict, run_id: int) -> str:
         lines.append("")
         lines.extend(settings_lines)
 
-    counts_line = _counts_line(status)
+    counts_line = _counts_line(status, is_test=bool(params.get("test")))
     if counts_line:
         lines.append(counts_line)
 
@@ -1835,7 +1855,7 @@ def _run_title(service_id: str, run_id: int, status: dict, cfg: dict) -> str:
     return status.get("niche_title") or params.get("url") or cfg["title"]
 
 
-def _final_result_caption(cfg: dict, title: str, status: dict) -> tuple[str, str | None]:
+def _final_result_caption(cfg: dict, title: str, status: dict, is_test: bool = False) -> tuple[str, str | None]:
     """
     Строит готовый HTML-текст итогового уведомления из финального status-словаря
     (done/error) — общий для ОБОИХ способов доставки: обычного (новое
@@ -1849,7 +1869,7 @@ def _final_result_caption(cfg: dict, title: str, status: dict) -> tuple[str, str
     (там строка по умолчанию скрыта), здесь она нужна безусловно, чтобы её
     можно было ожидать в конце любого итогового уведомления.
     """
-    counts_line = _counts_line(status, force=True)
+    counts_line = _counts_line(status, force=True, is_test=is_test)
     if status.get("status") == "done":
         summary = status.get("result_text") or "Готово, без сводки."
         text = f"✅ <b>{cfg['title']}</b> — {html.escape(str(title))} готово\n\n{summary}\n\n{counts_line}"
@@ -1873,7 +1893,8 @@ async def _deliver_result_by_edit(bot, chat_id: int, message_id: int, service_id
     в шапке файла про as_caption).
     """
     title = _run_title(service_id, run_id, status, cfg)
-    text, result_file = _final_result_caption(cfg, title, status)
+    text, result_file = _final_result_caption(
+        cfg, title, status, is_test=bool((mgr.get_params(service_id, run_id) or {}).get("test")))
 
     if result_file:
         try:
@@ -2010,7 +2031,8 @@ def _build_on_update(bot, service_id: str, cfg: dict, chat_id: int):
                 return
 
             title = _run_title(service_id, run_id, status, cfg)
-            text, result_file = _final_result_caption(cfg, title, status)
+            text, result_file = _final_result_caption(
+                cfg, title, status, is_test=bool((mgr.get_params(service_id, run_id) or {}).get("test")))
 
             if result_file:
                 try:
