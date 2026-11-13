@@ -49,6 +49,26 @@ CHECK_EVERY_SECONDS = 60
 
 _lock = asyncio.Lock()
 _loop_task: asyncio.Task | None = None
+# Колбэки «состояние автотеста изменилось» (начало и конец прогона) — UI
+# перерисовывает экран автотеста там, где он сейчас открыт (и только там).
+_listeners: list = []
+
+
+def add_listener(fn) -> None:
+    if fn not in _listeners:
+        _listeners.append(fn)
+
+
+async def _notify(bot) -> None:
+    for fn in list(_listeners):
+        try:
+            await fn(bot)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Автотест API: не удалось обновить экран: %s", e)
+
+
+def is_running() -> bool:
+    return _lock.locked()
 
 
 def _tz():
@@ -208,7 +228,11 @@ def verdict(result: dict | None) -> str:
 
 
 async def _send_result(bot, chat_id: int, result: dict, manual: bool) -> None:
-    from aiogram.types import FSInputFile
+    """Результат — всегда ОТДЕЛЬНЫМ сообщением с кнопкой «Закрыть»; рабочее
+    сообщение Shinoa (где пользователь ставит потоки) не трогаем."""
+    from aiogram.types import FSInputFile, InlineKeyboardMarkup, InlineKeyboardButton
+    close = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="❌ Закрыть", callback_data="close_message")]])
 
     head = "⏰ <b>Автотест API</b>" + (" (запуск вручную)" if manual else "")
     body = result.get("text") or ""
@@ -218,9 +242,10 @@ async def _send_result(bot, chat_id: int, result: dict, manual: bool) -> None:
     file = result.get("file")
     try:
         if file and Path(file).exists():
-            await bot.send_document(chat_id, FSInputFile(file), caption=text[:1024], parse_mode="HTML")
+            await bot.send_document(chat_id, FSInputFile(file), caption=text[:1024], parse_mode="HTML",
+                                    reply_markup=close)
         else:
-            await bot.send_message(chat_id, text[:4096], parse_mode="HTML")
+            await bot.send_message(chat_id, text[:4096], parse_mode="HTML", reply_markup=close)
     except Exception as e:  # noqa: BLE001 — сообщение не должно ронять цикл
         logger.warning("Автотест API: не удалось отправить результат: %s", e)
 
@@ -228,8 +253,12 @@ async def _send_result(bot, chat_id: int, result: dict, manual: bool) -> None:
 async def run_and_report(bot, chat_id: int | None, manual: bool = False,
                          service_id: str = SERVICE_ID) -> dict:
     """Прогон + запись итога + сообщение (по расписанию — только если не чисто)."""
-    result = await run_once(service_id)
+    task = asyncio.create_task(run_once(service_id))
+    await asyncio.sleep(0)   # run_once успел взять _lock — экран покажет «⏳ идёт проверка»
+    await _notify(bot)
+    result = await task
     save_last(result, service_id)
+    await _notify(bot)
     if chat_id and (manual or not result["ok"]):
         await _send_result(bot, chat_id, result, manual)
     return result

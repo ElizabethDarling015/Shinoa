@@ -51,6 +51,13 @@ class ViewStateCleanupMiddleware(BaseMiddleware):
             from handlers.services_control import _clear_view
             _clear_view(cq.message.chat.id, cq.message.message_id)
 
+        # Экран «⏰ Автотест API»: по окончании проверки он перерисовывается там, где
+        # открыт (_refresh_autotest_views). Любая другая кнопка в этом сообщении, даже
+        # из меню парсера, значит — пользователь ушёл с экрана, перерисовывать нельзя.
+        if cq and cq.message and not (cq.data or "").startswith("svc_autotest"):
+            from handlers.services_control import _forget_autotest_view
+            _forget_autotest_view(cq.message.chat.id, cq.message.message_id)
+
         # То же для 2FA: сообщение с кодом ушло под другой экран —
         # отложенное «скрыть код» не должно его перезаписать
         if cq and cq.message and not (cq.data or "").startswith("tfa:"):

@@ -96,6 +96,12 @@ def _clear_view(chat_id: int, message_id: int) -> None:
     _view_state.pop((chat_id, message_id), None)
 
 
+def _forget_autotest_view(chat_id: int, message_id: int) -> None:
+    """Снять пометку «тут открыт экран автотеста» (другие пометки не трогаем)."""
+    if (_view_state.get((chat_id, message_id)) or ("",))[0] == "autotest":
+        _view_state.pop((chat_id, message_id), None)
+
+
 def _find_thread_viewer(service_id: str, run_id: int) -> tuple[int, int, bool] | None:
     """Есть ли сейчас сообщение, показывающее карточку именно этого потока —
     и если да, то какое (chat_id, message_id) и живёт ли оно как подпись к файлу.
@@ -1327,7 +1333,8 @@ def _autotest_text(service_id: str, note: str = None) -> str:
         f"<b>Время:</b> {c['time']} (Екатеринбург)",
         f"<b>Ниша:</b> {html.escape(c['url'])}",
         f"<b>Прокси/куки:</b> {('пара #' + str(pair['id'])) if pair else 'без прокси (пар нет)'}",
-        f"<b>Последняя проверка:</b> {html.escape(auto_api_test.verdict(c['last']))}",
+        f"<b>Последняя проверка:</b> "
+        f"{'⏳ идёт сейчас' if auto_api_test.is_running() else html.escape(auto_api_test.verdict(c['last']))}",
         "",
         "Раз в день запускает тот же «Тест API», что и режим тестирования: запросы парсера и код "
         "сайта. Всё чисто — сообщения нет; есть 🟨/🟥 или тест не прошёл — придёт сообщение с "
@@ -1370,9 +1377,26 @@ def _autotest_time_keyboard(service_id: str) -> InlineKeyboardMarkup:
 
 async def _show_autotest(call: CallbackQuery, service_id: str, note: str = None):
     as_caption = bool(call.message.document)
-    _set_view(call.message.chat.id, call.message.message_id, "card", service_id)
+    # свой вид "autotest": по нему _refresh_autotest_views находит сообщения, где экран
+    # автотеста открыт прямо сейчас, и не трогает те, где пользователь уже в другом меню
+    _set_view(call.message.chat.id, call.message.message_id, "autotest", service_id, as_caption=as_caption)
     await _edit_card(call.message.bot, call.message.chat.id, call.message.message_id,
                      _autotest_text(service_id, note), _autotest_keyboard(service_id), as_caption)
+
+
+async def _refresh_autotest_views(bot) -> None:
+    """Начало/конец прогона автотеста (по кнопке или по расписанию): перерисовать
+    экран автотеста там, где он сейчас открыт. Ушёл в другое меню — сообщение не трогаем."""
+    for (chat_id, message_id), (kind, sid, _rid, as_caption) in list(_view_state.items()):
+        if kind != "autotest":
+            continue
+        try:
+            await _edit_card(bot, chat_id, message_id, _autotest_text(sid), _autotest_keyboard(sid), as_caption)
+        except TelegramBadRequest:
+            pass  # «message is not modified» и т.п.
+
+
+auto_api_test.add_listener(_refresh_autotest_views)
 
 
 @router.callback_query(F.data.startswith("svc_autotest:"))
@@ -1450,7 +1474,8 @@ async def step_autotest_url(message: Message, state: FSMContext):
         return
     await state.clear()
     auto_api_test.set_url(url, service_id)
-    _set_view(data["card_chat_id"], data["card_msg_id"], "card", service_id)
+    _set_view(data["card_chat_id"], data["card_msg_id"], "autotest", service_id,
+              as_caption=data.get("as_caption", False))
     await _edit_card(message.bot, data["card_chat_id"], data["card_msg_id"],
                      _autotest_text(service_id, "✅ Ниша сохранена."), _autotest_keyboard(service_id),
                      data.get("as_caption", False))
@@ -1459,21 +1484,16 @@ async def step_autotest_url(message: Message, state: FSMContext):
 @router.callback_query(F.data.startswith("svc_autotest_run:"))
 async def cb_svc_autotest_run(call: CallbackQuery):
     service_id = call.data.split(":", 1)[1]
-    if auto_api_test._lock.locked():
+    if auto_api_test.is_running():
         await call.answer("Проверка уже идёт", show_alert=True)
         return
-    await call.answer("Запускаю Тест API…")
-    await _show_autotest(call, service_id, "⏳ Проверяю — до минуты, результат придёт отдельным сообщением.")
-
-    async def _run():
-        await auto_api_test.run_and_report(call.message.bot, call.message.chat.id, manual=True,
-                                           service_id=service_id)
-        try:
-            await _show_autotest(call, service_id)
-        except TelegramBadRequest:
-            pass  # экран уже сменили — не страшно
-
-    asyncio.create_task(_run())
+    await call.answer("Запускаю Тест API — результат придёт отдельным сообщением")
+    # Экран обновят колбэки автотеста (_refresh_autotest_views) — в начале «⏳ идёт сейчас»,
+    # в конце новая «Последняя проверка», и только если экран автотеста ещё открыт.
+    task = asyncio.create_task(auto_api_test.run_and_report(
+        call.message.bot, call.message.chat.id, manual=True, service_id=service_id))
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
 
 
 @router.callback_query(F.data.startswith("svc_setting_field:"))
