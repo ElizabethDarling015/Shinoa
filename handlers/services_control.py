@@ -38,6 +38,7 @@ from services import service_manager as mgr
 from services import proxy_pairs
 from services import service_updater
 from services.proxy_tools import check_proxy
+from services import auto_api_test
 
 logger = logging.getLogger(__name__)
 router = Router()
@@ -51,6 +52,10 @@ class ServiceInput(StatesGroup):
 
 class ServiceSettingsInput(StatesGroup):
     waiting_value = State()
+
+
+class AutoTestInput(StatesGroup):
+    waiting_url = State()  # Настройки → ⏰ Автотест API → 🔗 Ниша
 
 
 class PairInput(StatesGroup):
@@ -868,6 +873,12 @@ UPDATE_HEADER = "🔄 <b>Обновить</b>"
 PARAMS_HEADER = "🔧 <b>Параметры</b>"
 
 
+def _has_auto_api_test(cfg: dict) -> bool:
+    """Автотест API — пока только у Playerok Parser (у него есть режим «Тест API»)."""
+    own = get_service(auto_api_test.SERVICE_ID)
+    return bool(own) and cfg.get("title") == own.get("title")
+
+
 def _settings_hub_text(cfg: dict) -> str:
     """Экран «Настройки»: что делает каждая кнопка (порядок — как на клавиатуре)."""
     lines = [SETTINGS_HEADER, ""]
@@ -883,6 +894,11 @@ def _settings_hub_text(cfg: dict) -> str:
         "• 🗑 Удалить репорты/логи — очистить отчёты и логи завершённых потоков "
         "(логи идущих потоков не трогаются)",
         "• 🔄 Обновить — скачать новую версию сервиса с GitHub, прогнать тесты и применить",
+    ]
+    if _has_auto_api_test(cfg):
+        lines.append("• ⏰ Автотест API — каждый день проверять API и код сайта; "
+                     "сообщение приходит, только если что-то изменилось")
+    lines += [
         "• ⬅️ Назад — вернуться в меню сервиса",
         "• 🏠 В главное меню — главное меню бота",
     ]
@@ -907,8 +923,9 @@ def _settings_hub_keyboard(service_id: str, cfg: dict) -> InlineKeyboardMarkup:
     ])
     rows.append([
         InlineKeyboardButton(text="🔄 Обновить", callback_data=f"svc_update_check:{service_id}"),
-        # Заглушка — чтобы ряд был из двух кнопок; место под следующую функцию.
-        InlineKeyboardButton(text="➖", callback_data="svc_noop"),
+        # Автотест API занял место заглушки «➖»; у сервисов без него заглушка остаётся.
+        InlineKeyboardButton(text="⏰ Автотест API", callback_data=f"svc_autotest:{service_id}")
+        if _has_auto_api_test(cfg) else InlineKeyboardButton(text="➖", callback_data="svc_noop"),
     ])
     rows.append([
         InlineKeyboardButton(text="⬅️ Назад", callback_data=f"svc_open:{service_id}"),
@@ -1290,6 +1307,173 @@ async def cb_svc_set_testmode(call: CallbackQuery):
     as_caption = bool(call.message.document)
     await _edit_card(call.message.bot, call.message.chat.id, call.message.message_id,
                       _test_mode_text(service_id, cfg), _test_mode_keyboard(service_id, cfg), as_caption)
+
+
+# ──────────────────────────────────────────────────────────
+# Автотест API (Настройки → ⏰ Автотест API) — тот же «Тест API», что в
+# режиме тестирования, но раз в день по расписанию (services/auto_api_test.py).
+# Ручной «Тест API» через режим тестирования остаётся как был.
+# ──────────────────────────────────────────────────────────
+
+AUTOTEST_HEADER = "⏰ <b>Автотест API</b>"
+
+
+def _autotest_text(service_id: str, note: str = None) -> str:
+    c = auto_api_test.get_config(service_id)
+    pair = auto_api_test._pick_pair(service_id)
+    lines = [
+        AUTOTEST_HEADER, "",
+        f"<b>Состояние:</b> {'✅ включён' if c['enabled'] else '⚪ выключен'}",
+        f"<b>Время:</b> {c['time']} (Екатеринбург)",
+        f"<b>Ниша:</b> {html.escape(c['url'])}",
+        f"<b>Прокси/куки:</b> {('пара #' + str(pair['id'])) if pair else 'без прокси (пар нет)'}",
+        f"<b>Последняя проверка:</b> {html.escape(auto_api_test.verdict(c['last']))}",
+        "",
+        "Раз в день запускает тот же «Тест API», что и режим тестирования: запросы парсера и код "
+        "сайта. Всё чисто — сообщения нет; есть 🟨/🟥 или тест не прошёл — придёт сообщение с "
+        "файлом отчёта. Если Shinoa в это время не работала, проверка пройдёт сразу после запуска.",
+    ]
+    if note:
+        lines += ["", note]
+    return "\n".join(lines)
+
+
+def _autotest_keyboard(service_id: str) -> InlineKeyboardMarkup:
+    c = auto_api_test.get_config(service_id)
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="✅ Включён" if c["enabled"] else "⚪ Выключен",
+                                 callback_data=f"svc_autotest_toggle:{service_id}"),
+            InlineKeyboardButton(text="🕐 Время", callback_data=f"svc_autotest_time:{service_id}"),
+        ],
+        [
+            InlineKeyboardButton(text="🔗 Ниша", callback_data=f"svc_autotest_url:{service_id}"),
+            InlineKeyboardButton(text="▶️ Проверить сейчас", callback_data=f"svc_autotest_run:{service_id}"),
+        ],
+        [
+            InlineKeyboardButton(text="⬅️ К настройкам", callback_data=f"svc_settings:{service_id}"),
+            InlineKeyboardButton(text="🏠 В главное меню", callback_data="start_main"),
+        ],
+    ])
+
+
+def _autotest_time_keyboard(service_id: str) -> InlineKeyboardMarkup:
+    current = auto_api_test.get_config(service_id)["time"]
+    # в callback_data время без «:» — двоеточие там разделитель полей
+    buttons = [InlineKeyboardButton(text=("✅ " if t == current else "") + t,
+                                    callback_data=f"svc_autotest_settime:{service_id}:{t.replace(':', '')}")
+               for t in auto_api_test.TIME_CHOICES]
+    rows = [buttons[i:i + 4] for i in range(0, len(buttons), 4)]
+    rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data=f"svc_autotest:{service_id}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def _show_autotest(call: CallbackQuery, service_id: str, note: str = None):
+    as_caption = bool(call.message.document)
+    _set_view(call.message.chat.id, call.message.message_id, "card", service_id)
+    await _edit_card(call.message.bot, call.message.chat.id, call.message.message_id,
+                     _autotest_text(service_id, note), _autotest_keyboard(service_id), as_caption)
+
+
+@router.callback_query(F.data.startswith("svc_autotest:"))
+async def cb_svc_autotest(call: CallbackQuery, state: FSMContext):
+    await state.clear()
+    service_id = call.data.split(":", 1)[1]
+    await call.answer()
+    await _show_autotest(call, service_id)
+
+
+@router.callback_query(F.data.startswith("svc_autotest_toggle:"))
+async def cb_svc_autotest_toggle(call: CallbackQuery):
+    service_id = call.data.split(":", 1)[1]
+    enabled = not auto_api_test.get_config(service_id)["enabled"]
+    auto_api_test.set_enabled(enabled, call.message.chat.id, service_id)
+    await call.answer("Автотест включён" if enabled else "Автотест выключен")
+    await _show_autotest(call, service_id)
+
+
+@router.callback_query(F.data.startswith("svc_autotest_time:"))
+async def cb_svc_autotest_time(call: CallbackQuery):
+    service_id = call.data.split(":", 1)[1]
+    await call.answer()
+    as_caption = bool(call.message.document)
+    await _edit_card(call.message.bot, call.message.chat.id, call.message.message_id,
+                     f"{AUTOTEST_HEADER}\n\nВо сколько проверять (время Екатеринбурга)?",
+                     _autotest_time_keyboard(service_id), as_caption)
+
+
+@router.callback_query(F.data.startswith("svc_autotest_settime:"))
+async def cb_svc_autotest_settime(call: CallbackQuery):
+    _, service_id, hhmm = call.data.split(":", 2)
+    t = f"{hhmm[:2]}:{hhmm[2:]}"
+    if t not in auto_api_test.TIME_CHOICES:
+        await call.answer("Неизвестное время", show_alert=True)
+        return
+    auto_api_test.set_time(t, service_id)
+    await call.answer(f"Время: {t}")
+    await _show_autotest(call, service_id)
+
+
+@router.callback_query(F.data.startswith("svc_autotest_url:"))
+async def cb_svc_autotest_url(call: CallbackQuery, state: FSMContext):
+    service_id = call.data.split(":", 1)[1]
+    cfg = get_service(service_id)
+    await call.answer()
+    as_caption = bool(call.message.document)
+    await state.set_state(AutoTestInput.waiting_url)
+    await state.update_data(service_id=service_id, as_caption=as_caption,
+                            card_chat_id=call.message.chat.id, card_msg_id=call.message.message_id)
+    _set_view(call.message.chat.id, call.message.message_id, "input", service_id)
+    await _edit_card(call.message.bot, call.message.chat.id, call.message.message_id,
+                     f"{AUTOTEST_HEADER}\n\n{cfg['input_prompts']['url']}",
+                     InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+                         text="❌ Отмена", callback_data=f"svc_autotest:{service_id}")]]),
+                     as_caption)
+
+
+@router.message(AutoTestInput.waiting_url, lambda m: not _is_command(m))
+async def step_autotest_url(message: Message, state: FSMContext):
+    url = (message.text or "").strip()
+    data = await state.get_data()
+    service_id = data["service_id"]
+    cfg = get_service(service_id)
+    try:
+        await message.delete()
+    except TelegramBadRequest:
+        pass
+    back = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+        text="❌ Отмена", callback_data=f"svc_autotest:{service_id}")]])
+    if not url.startswith("http"):
+        await _edit_card(message.bot, data["card_chat_id"], data["card_msg_id"],
+                         f"{AUTOTEST_HEADER}\n\n{_invalid_input_text(cfg['input_prompts']['url'])}",
+                         back, data.get("as_caption", False))
+        return
+    await state.clear()
+    auto_api_test.set_url(url, service_id)
+    _set_view(data["card_chat_id"], data["card_msg_id"], "card", service_id)
+    await _edit_card(message.bot, data["card_chat_id"], data["card_msg_id"],
+                     _autotest_text(service_id, "✅ Ниша сохранена."), _autotest_keyboard(service_id),
+                     data.get("as_caption", False))
+
+
+@router.callback_query(F.data.startswith("svc_autotest_run:"))
+async def cb_svc_autotest_run(call: CallbackQuery):
+    service_id = call.data.split(":", 1)[1]
+    if auto_api_test._lock.locked():
+        await call.answer("Проверка уже идёт", show_alert=True)
+        return
+    await call.answer("Запускаю Тест API…")
+    await _show_autotest(call, service_id, "⏳ Проверяю — до минуты, результат придёт отдельным сообщением.")
+
+    async def _run():
+        await auto_api_test.run_and_report(call.message.bot, call.message.chat.id, manual=True,
+                                           service_id=service_id)
+        try:
+            await _show_autotest(call, service_id)
+        except TelegramBadRequest:
+            pass  # экран уже сменили — не страшно
+
+    asyncio.create_task(_run())
 
 
 @router.callback_query(F.data.startswith("svc_setting_field:"))

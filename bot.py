@@ -566,6 +566,14 @@ async def main():
     except Exception as e:
         logger.warning("Не удалось восстановить сервисные потоки после рестарта: %s", e)
 
+    # Автотест API парсера (Настройки → ⏰ Автотест API): фоновый цикл раз в минуту
+    # проверяет, не пора ли — см. services/auto_api_test.py.
+    try:
+        from services import auto_api_test
+        auto_api_test.start_loop(bot)
+    except Exception as e:
+        logger.warning("Не удалось запустить автотест API: %s", e)
+
     logger.info("Бот запущен ✅")
 
     try:
