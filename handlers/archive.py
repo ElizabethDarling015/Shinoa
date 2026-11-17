@@ -30,7 +30,7 @@ from datetime import datetime, timedelta
 import pytz
 from aiogram import Router, F, Bot
 from aiogram.dispatcher.event.bases import SkipHandler
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter
 from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -278,11 +278,49 @@ async def _edit(message: Message, text: str, entities: list[MessageEntity],
                              reply_markup=kb)
 
 
-async def _drop(message: Message) -> None:
+# Паузы перед повторными попытками удалить сообщение, если связь с
+# api.telegram.org оборвалась (Connection reset, таймаут). Повторы идут в фоне —
+# экран создания/редактирования не ждёт их.
+DELETE_RETRY_DELAYS = (2, 5, 15, 60)
+_delete_tasks: set[asyncio.Task] = set()
+
+
+async def _delete_message(bot: Bot, chat_id: int, message_id: int) -> None:
+    """
+    Удаляет сообщение. При сетевой ошибке или флуд-лимите — повторяет в фоне.
+    Если Telegram ответил отказом (сообщения уже нет, старше 48 часов) —
+    не повторяем: это не исправится.
+    """
     try:
-        await message.delete()
+        await bot.delete_message(chat_id, message_id)
+    except (TelegramNetworkError, TelegramRetryAfter) as e:
+        logger.info("Архив: сообщение %s не удалено (%s) — повторю в фоне", message_id, e)
+        task = asyncio.create_task(_delete_retry(bot, chat_id, message_id))
+        _delete_tasks.add(task)
+        task.add_done_callback(_delete_tasks.discard)
     except Exception as e:
-        logger.info("Архив: не удалось удалить сообщение: %s", e)
+        logger.info("Архив: не удалось удалить сообщение %s: %s", message_id, e)
+
+
+async def _delete_retry(bot: Bot, chat_id: int, message_id: int) -> None:
+    for delay in DELETE_RETRY_DELAYS:
+        await asyncio.sleep(delay)
+        try:
+            await bot.delete_message(chat_id, message_id)
+            logger.info("Архив: сообщение %s удалено с повторной попытки", message_id)
+            return
+        except TelegramRetryAfter as e:
+            await asyncio.sleep(e.retry_after)
+        except TelegramNetworkError:
+            continue
+        except Exception as e:
+            logger.info("Архив: сообщение %s удалить не удалось: %s", message_id, e)
+            return
+    logger.warning("Архив: сообщение %s так и не удалено — нет связи с Telegram", message_id)
+
+
+async def _drop(message: Message) -> None:
+    await _delete_message(message.bot, message.chat.id, message.message_id)
 
 
 # ──────────────────────────────────────────────────────────
@@ -1034,10 +1072,7 @@ async def _edit_lost(call: CallbackQuery, state: FSMContext) -> None:
 
 async def _drop_messages(bot: Bot, chat_id: int, message_ids) -> None:
     for mid in message_ids or []:
-        try:
-            await bot.delete_message(chat_id, int(mid))
-        except Exception as e:
-            logger.info("Архив: не удалось удалить сообщение %s: %s", mid, e)
+        await _delete_message(bot, chat_id, int(mid))
 
 
 async def _to_edit_menu(bot: Bot, chat_id: int, state: FSMContext, info: str | None = None):
