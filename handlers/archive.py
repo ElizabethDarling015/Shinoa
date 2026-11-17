@@ -201,6 +201,26 @@ def _grid(buttons: list[InlineKeyboardButton]) -> list[list[InlineKeyboardButton
     return rows
 
 
+LIST_SEPARATOR = "━" * 16
+LIST_TAGS_MAX = 80
+
+
+def _list_entry(item: dict, tz) -> list:
+    """
+    Одна заметка в тексте списка:
+        💡 Название | #тег #тег
+        📅 17.11.2026 11:39
+        ━━━━━━━━━━━━━━━━
+    """
+    emoji = TYPE_EMOJI.get(item["type"], "📌")
+    parts = [f"{emoji} ", Bold(_cut(_title(item), LIST_TITLE_MAX))]
+    tags = _tags_str(item.get("tags"))
+    if tags:
+        parts.append(f" | {_cut(tags, LIST_TAGS_MAX)}")
+    parts.append(f"\n📅 {_fmt_date(item.get('created_at'), tz)}\n{LIST_SEPARATOR}\n")
+    return parts
+
+
 def _item_button(item: dict, list_page: int) -> InlineKeyboardButton:
     emoji = TYPE_EMOJI.get(item["type"], "📌")
     return InlineKeyboardButton(
@@ -255,13 +275,10 @@ async def _render_list(chat_id: int, page: int):
     page = min(max(page, 0), pages - 1)
     items = await db.get_items_page(chat_id, page * PAGE_SIZE, PAGE_SIZE)
 
-    lines = ["📂 ", Bold("Твои заметки"), f" (всего {total})\n"]
+    tz = await _user_tz(chat_id)
+    lines = ["📂 ", Bold("Твои заметки"), f" (всего {total})\n\n"]
     for item in items:
-        emoji = TYPE_EMOJI.get(item["type"], "📌")
-        tags = _tags_str(item.get("tags"))
-        lines += ["\n", f"{emoji} ", Bold(_cut(_title(item), LIST_TITLE_MAX))]
-        if tags:
-            lines += ["  ", tags]
+        lines += _list_entry(item, tz)
     rows = _grid([_item_button(item, page) for item in items])
 
     if pages > 1:
@@ -1382,16 +1399,13 @@ async def cmd_find(message: Message):
         await message.answer(**Text(f"🔍 По запросу «{query}» ничего не найдено.🙄").as_kwargs())
         return
 
-    lines = ["🔍 ", Bold(f"Найдено: {len(items)}"), "\n"]
+    tz = await _user_tz(message.chat.id)
+    lines = ["🔍 ", Bold(f"Найдено: {len(items)}"), "\n\n"]
     for item in items[:10]:
-        emoji = TYPE_EMOJI.get(item["type"], "📌")
-        lines += ["\n", f"{emoji} ", Bold(_cut(_title(item), LIST_TITLE_MAX))]
-        tags_str = _tags_str(item.get("tags"))
-        if tags_str:
-            lines += ["  ", tags_str]
+        lines += _list_entry(item, tz)
     rows = _grid([_item_button(item, 0) for item in items[:10]])
     if len(items) > 10:
-        lines += ["\n\n", Italic(f"Показаны первые 10 из {len(items)}.")]
+        lines += ["\n", Italic(f"Показаны первые 10 из {len(items)}.")]
     rows.append(_nav_row())
 
     await message.answer(reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
