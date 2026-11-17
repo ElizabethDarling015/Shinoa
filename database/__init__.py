@@ -26,6 +26,8 @@ from database.archive import (
     delete_item,
     get_recent_items,
     get_item_by_id,
+    get_items_page,
+    count_items,
     ARCHIVE_TYPES
 )
 from database.users import get_user, upsert_user, set_city, set_digest_time, get_all_users
@@ -47,6 +49,6 @@ __all__ = [
     "create_habit", "get_habits", "get_habit", "delete_habit",
     "log_habit", "get_streak", "get_week_stats", "is_done_today", "get_all_active_habits",
     "HABIT_CATEGORIES",
-    "save_item", "search_items", "delete_item", "get_recent_items", "get_item_by_id", "ARCHIVE_TYPES",
+    "save_item", "search_items", "delete_item", "get_recent_items", "get_item_by_id", "get_items_page", "count_items", "ARCHIVE_TYPES",
     "get_user", "upsert_user", "set_city", "set_digest_time", "get_all_users",
 ]

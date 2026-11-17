@@ -22,6 +22,15 @@ logger = logging.getLogger(__name__)
 MIGRATIONS_DIR = Path(__file__).parent / "migrations"
 
 
+def _py_lower(value):
+    """
+    lower() для SQL. Встроенный lower()/LIKE в SQLite меняют регистр только у
+    латиницы — «Сервер» не находился по запросу «сервер». Питоновский
+    str.lower понимает любой алфавит.
+    """
+    return value.lower() if isinstance(value, str) else value
+
+
 @asynccontextmanager
 async def get_db():
     """Открывает соединение с БД с защитой от блокировок при старте."""
@@ -30,6 +39,7 @@ async def get_db():
         db.row_factory = aiosqlite.Row
         await db.execute("PRAGMA foreign_keys = ON")
         await db.execute("PRAGMA busy_timeout = 10000")  # 10 секунд ожидания
+        await db.create_function("py_lower", 1, _py_lower, deterministic=True)
         yield db
 
 

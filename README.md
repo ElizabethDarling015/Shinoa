@@ -27,7 +27,7 @@ reminder_bot/
 │   ├── list_tasks.py          ← /list, /delete
 │   ├── snooze.py              ← inline-кнопки (✅⏰❌)
 │   ├── habits.py              ← /habits, /habit_new
-│   ├── archive.py             ← /idea, /find, фото, документы
+│   ├── archive.py             ← /idea, /find, заметки и вложения
 │   └── stats.py               ← /stats
 │
 ├── scheduler/
@@ -64,7 +64,7 @@ python bot.py
 | /habits | Список привычек |
 | /habit_new | Создать привычку |
 | /delete_habit `<id>` | Удалить привычку |
-| /idea | Сохранить идею с тегами |
+| /idea | Новая заметка: текст (с оформлением), вложение, название, теги |
 | /find `<запрос>` | Поиск по архиву |
 | /stats | Статистика и streak'и |
 
