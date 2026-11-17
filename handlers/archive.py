@@ -14,7 +14,8 @@
 отдельным сообщением с «Закрыть». Файлов в заметке может быть несколько
 (таблица archive_files).
 Редактирование — раздельно: текст / название / теги / файлы (см. EditNote).
-/find — поиск по архиву, просто число — открыть заметку с таким номером.
+«🔍 Поиск» — запрос + фильтры (тип, теги, период), см. ArchiveSearch.
+Просто число — открыть заметку с таким номером.
 
 Текст хранится вместе с оформлением (entities) и отправляется обратно через
 параметр entities, а не HTML — см. services/archive_format.py.
@@ -23,7 +24,8 @@
 import asyncio
 import logging
 import math
-from datetime import datetime
+import re
+from datetime import datetime, timedelta
 
 import pytz
 from aiogram import Router, F, Bot
@@ -97,7 +99,7 @@ def _lock(chat_id: int) -> asyncio.Lock:
 
 
 def _not_command(message: Message) -> bool:
-    """Команды (/start, /find...) не должны становиться текстом заметки."""
+    """Команды (/start, /idea...) не должны становиться текстом заметки."""
     return not (message.text or "").startswith("/")
 
 
@@ -221,12 +223,38 @@ def _list_entry(item: dict, tz) -> list:
     return parts
 
 
-def _item_button(item: dict, list_page: int) -> InlineKeyboardButton:
+def _item_button(item: dict, back: str) -> InlineKeyboardButton:
     emoji = TYPE_EMOJI.get(item["type"], "📌")
     return InlineKeyboardButton(
         text=f"{emoji} {_cut(_title(item), BUTTON_TITLE_MAX)}",
-        callback_data=f"view_item:{item['id']}:{list_page}",
+        callback_data=f"view_item:{item['id']}:{back}",
     )
+
+
+# «Точка возврата» из карточки/редактирования: "3" — страница 3 списка всех
+# заметок, "s3" — страница 3 результатов поиска.
+_BACK_RE = re.compile(r"^s?\d+$")
+
+
+def _back_token(raw: str | None) -> str:
+    return raw if raw and _BACK_RE.match(raw) else "0"
+
+
+def _back_cb(back: str) -> str:
+    return f"srch_page:{back[1:]}" if back.startswith("s") else f"idea_page:{back}"
+
+
+async def _render_back(chat_id: int, back: str):
+    """→ (text, entities, keyboard) экрана, куда ведёт точка возврата."""
+    if back.startswith("s"):
+        return await _render_search_results(chat_id, int(back[1:]))
+    text, entities, kb, _ = await _render_list(chat_id, int(back))
+    return text, entities, kb
+
+
+async def _show_back(message: Message, chat_id: int, back: str) -> None:
+    text, entities, kb = await _render_back(chat_id, back)
+    await _edit(message, text, entities, kb)
 
 
 def _close_kb() -> InlineKeyboardMarkup:
@@ -279,7 +307,7 @@ async def _render_list(chat_id: int, page: int):
     lines = ["📂 ", Bold("Твои заметки"), f" (всего {total})\n\n"]
     for item in items:
         lines += _list_entry(item, tz)
-    rows = _grid([_item_button(item, page) for item in items])
+    rows = _grid([_item_button(item, str(page)) for item in items])
 
     if pages > 1:
         pager = []
@@ -323,12 +351,6 @@ async def cb_idea_noop(call: CallbackQuery):
     await call.answer()
 
 
-@router.callback_query(F.data == "idea_search")
-async def cb_idea_search(call: CallbackQuery):
-    # Экран поиска с фильтрами — следующий патч
-    await call.answer("🚧 Поиск с фильтрами в разработке. Пока работает команда /find", show_alert=True)
-
-
 # ──────────────────────────────────────────────────────────
 # Карточка заметки
 # ──────────────────────────────────────────────────────────
@@ -363,7 +385,7 @@ def _card_header(item: dict, date: str) -> Text:
     return Text(*parts)
 
 
-async def _render_card(item: dict, chat_id: int, list_page: int, part: int):
+async def _render_card(item: dict, chat_id: int, back: str, part: int):
     """→ (text, entities, keyboard). Длинный текст делится на части ◀️ 1/3 ▶️."""
     tz = await _user_tz(chat_id)
     head = _card_header(item, _fmt_date(item.get("created_at"), tz)).render()
@@ -382,18 +404,18 @@ async def _render_card(item: dict, chat_id: int, list_page: int, part: int):
         pager = []
         if part > 0:
             pager.append(InlineKeyboardButton(
-                text="◀️", callback_data=f"view_item:{item_id}:{list_page}:{part - 1}"))
+                text="◀️", callback_data=f"view_item:{item_id}:{back}:{part - 1}"))
         pager.append(InlineKeyboardButton(text=f"{part + 1} / {len(parts)}", callback_data="idea_noop"))
         if part < len(parts) - 1:
             pager.append(InlineKeyboardButton(
-                text="▶️", callback_data=f"view_item:{item_id}:{list_page}:{part + 1}"))
+                text="▶️", callback_data=f"view_item:{item_id}:{back}:{part + 1}"))
         rows.append(pager)
     rows.append([
-        InlineKeyboardButton(text="✏️ Редактировать", callback_data=f"edit_item:{item_id}:{list_page}"),
-        InlineKeyboardButton(text="🗑 Удалить", callback_data=f"delete_item:{item_id}:{list_page}"),
+        InlineKeyboardButton(text="✏️ Редактировать", callback_data=f"edit_item:{item_id}:{back}"),
+        InlineKeyboardButton(text="🗑 Удалить", callback_data=f"delete_item:{item_id}:{back}"),
     ])
     rows.append([
-        InlineKeyboardButton(text="⬅️ К списку заметок", callback_data=f"idea_page:{list_page}"),
+        InlineKeyboardButton(text="⬅️ К списку заметок", callback_data=_back_cb(back)),
         InlineKeyboardButton(text="🏠 На главную", callback_data="start_main"),
     ])
     return text, entities, InlineKeyboardMarkup(inline_keyboard=rows)
@@ -437,20 +459,26 @@ async def _send_files(bot: Bot, chat_id: int, item: dict) -> None:
         await _send_file(bot, chat_id, item, f, i, len(files), _close_kb())
 
 
-def _parse_view(data: str) -> tuple[int, int, int | None]:
-    """view_item:<id>[:<страница списка>[:<часть текста>]]"""
+def _parse_view(data: str) -> tuple[int, str, int | None]:
+    """view_item:<id>[:<точка возврата>[:<часть текста>]]"""
     parts = data.split(":")
     item_id = int(parts[1])
-    list_page = int(parts[2]) if len(parts) > 2 else 0
+    back = _back_token(parts[2] if len(parts) > 2 else None)
     part = int(parts[3]) if len(parts) > 3 else None
-    return item_id, list_page, part
+    return item_id, back, part
+
+
+def _parse_id_back(data: str) -> tuple[int, str]:
+    """<префикс>:<id>[:<точка возврата>]"""
+    parts = data.split(":")
+    return int(parts[1]), _back_token(parts[2] if len(parts) > 2 else None)
 
 
 @router.callback_query(F.data.startswith("view_item:"))
 async def cb_view_item(call: CallbackQuery, state: FSMContext):
     await state.clear()
     try:
-        item_id, list_page, part = _parse_view(call.data)
+        item_id, back, part = _parse_view(call.data)
     except (IndexError, ValueError):
         await call.answer()
         return
@@ -458,11 +486,11 @@ async def cb_view_item(call: CallbackQuery, state: FSMContext):
     item = await db.get_item_by_id(item_id, chat_id)
     if not item:
         await call.answer("⚠️ Заметка не найдена или была удалена🙄", show_alert=True)
-        await _show_list(call.message, chat_id, list_page)
+        await _show_back(call.message, chat_id, back)
         return
 
     await call.answer()
-    text, entities, kb = await _render_card(item, chat_id, list_page, part or 0)
+    text, entities, kb = await _render_card(item, chat_id, back, part or 0)
     await _edit(call.message, text, entities, kb)
 
     # Открытие карточки (без номера части) — файлы сразу ниже отдельными
@@ -493,17 +521,15 @@ async def cb_item_media(call: CallbackQuery):
 
 @router.callback_query(F.data.startswith("delete_item:"))
 async def cb_delete_item(call: CallbackQuery):
-    parts = call.data.split(":")
     try:
-        item_id = int(parts[1])
-        list_page = int(parts[2]) if len(parts) > 2 else 0
+        item_id, back = _parse_id_back(call.data)
     except (IndexError, ValueError):
         await call.answer()
         return
     item = await db.get_item_by_id(item_id, call.message.chat.id)
     if not item:
         await call.answer("⚠️ Заметка не найдена или уже удалена🙄", show_alert=True)
-        await _show_list(call.message, call.message.chat.id, list_page)
+        await _show_back(call.message, call.message.chat.id, back)
         return
 
     await call.answer()
@@ -513,18 +539,16 @@ async def cb_delete_item(call: CallbackQuery):
         f"{emoji} ", Bold(_cut(_title(item), TITLE_MAX)), "  ", Code(f"[#{item_id}]"),
     ).render()
     kb = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="✅ Да, удалить", callback_data=f"delete_yes:{item_id}:{list_page}"),
-        InlineKeyboardButton(text="↩️ Нет", callback_data=f"view_item:{item_id}:{list_page}:0"),
+        InlineKeyboardButton(text="✅ Да, удалить", callback_data=f"delete_yes:{item_id}:{back}"),
+        InlineKeyboardButton(text="↩️ Нет", callback_data=f"view_item:{item_id}:{back}:0"),
     ]])
     await _edit(call.message, text, entities, kb)
 
 
 @router.callback_query(F.data.startswith("delete_yes:"))
 async def cb_delete_yes(call: CallbackQuery):
-    parts = call.data.split(":")
     try:
-        item_id = int(parts[1])
-        list_page = int(parts[2]) if len(parts) > 2 else 0
+        item_id, back = _parse_id_back(call.data)
     except (IndexError, ValueError):
         await call.answer()
         return
@@ -533,7 +557,7 @@ async def cb_delete_yes(call: CallbackQuery):
         await call.answer("🗑 Заметка удалена", show_alert=True)
     else:
         await call.answer("⚠️ Заметка не найдена или уже удалена🙄", show_alert=True)
-    await _show_list(call.message, chat_id, list_page)
+    await _show_back(call.message, chat_id, back)
 
 
 # ──────────────────────────────────────────────────────────
@@ -553,7 +577,7 @@ async def handle_just_number(message: Message):
         raise SkipHandler()
 
     await _drop(message)
-    text, entities, kb = await _render_card(item, chat_id, 0, 0)
+    text, entities, kb = await _render_card(item, chat_id, "0", 0)
     await message.answer(text=text, entities=entities, parse_mode=None, reply_markup=kb)
     await _send_files(message.bot, chat_id, item)
 
@@ -1005,7 +1029,7 @@ async def _edit_lost(call: CallbackQuery, state: FSMContext) -> None:
     data = await state.get_data()
     await state.clear()
     await call.answer("⚠️ Заметка не найдена или редактирование уже закрыто🙄", show_alert=True)
-    await _show_list(call.message, call.message.chat.id, data.get("list_page", 0))
+    await _show_back(call.message, call.message.chat.id, _back_token(data.get("back")))
 
 
 async def _drop_messages(bot: Bot, chat_id: int, message_ids) -> None:
@@ -1022,7 +1046,7 @@ async def _to_edit_menu(bot: Bot, chat_id: int, state: FSMContext, info: str | N
     await _drop_messages(bot, chat_id, data.get("text_msgs"))
     if not item:
         await state.clear()
-        text, entities, kb, _ = await _render_list(chat_id, data.get("list_page", 0))
+        text, entities, kb = await _render_back(chat_id, _back_token(data.get("back")))
         await _show_screen_raw(bot, chat_id, data.get("screen_id"), text, entities, kb)
         return
     await state.set_state(EditNote.menu)
@@ -1053,20 +1077,18 @@ async def _rerender(bot: Bot, chat_id: int, state: FSMContext, screen_fn) -> Non
 
 @router.callback_query(F.data.startswith("edit_item:"))
 async def cb_edit_item(call: CallbackQuery, state: FSMContext):
-    parts = call.data.split(":")
     try:
-        item_id = int(parts[1])
-        list_page = int(parts[2]) if len(parts) > 2 else 0
+        item_id, back = _parse_id_back(call.data)
     except (IndexError, ValueError):
         await call.answer()
         return
     await state.clear()
     if not await db.get_item_by_id(item_id, call.message.chat.id):
-        await state.update_data(list_page=list_page)
+        await state.update_data(back=back)
         await _edit_lost(call, state)
         return
     await call.answer()
-    await state.update_data(item_id=item_id, list_page=list_page,
+    await state.update_data(item_id=item_id, back=back,
                             screen_id=call.message.message_id, file_msgs={})
     await _to_edit_menu(call.bot, call.message.chat.id, state)
 
@@ -1077,7 +1099,7 @@ async def cb_edit_exit(call: CallbackQuery, state: FSMContext):
     data = await state.get_data()
     await state.clear()
     await call.answer()
-    await _show_list(call.message, call.message.chat.id, data.get("list_page", 0))
+    await _show_back(call.message, call.message.chat.id, _back_token(data.get("back")))
 
 
 @router.callback_query(StateFilter(EditNote.text, EditNote.title, EditNote.tags), F.data == "edit_back")
@@ -1361,12 +1383,365 @@ async def cb_afile_del(call: CallbackQuery, state: FSMContext):
         await _drop_messages(call.bot, chat_id,
                              [m for m in (data.get("file_msgs") or {}) if m != str(call.message.message_id)])
         await state.clear()
-        text, entities, kb, _ = await _render_list(chat_id, data.get("list_page", 0))
+        text, entities, kb = await _render_back(chat_id, _back_token(data.get("back")))
         await _show_screen_raw(call.bot, chat_id, data.get("screen_id"), text, entities, kb)
 
 
 # ──────────────────────────────────────────────────────────
-# /save, /find
+# Поиск с фильтрами (кнопка «🔍 Поиск» в меню архива)
+#
+# Экран поиска: присланный текст — запрос (название и текст заметки).
+# Фильтры: тип (несколько сразу), теги (заметке достаточно любого из
+# отмеченных), период. «🔎 Показать» ищет и без запроса — только по фильтрам.
+# Параметры поиска живут в памяти по chat_id: карточка из результатов
+# сбрасывает FSM, а вернуться к результатам («К списку заметок») нужно.
+# ──────────────────────────────────────────────────────────
+
+class ArchiveSearch(StatesGroup):
+    query = State()
+
+
+SEARCH_TYPES = ["idea", "photo", "video", "voice", "audio", "document", "video_note", "animation"]
+SEARCH_TYPE_NAME = {**TYPE_NAME, "idea": "Текст", "voice": "Голосовые", "document": "Документы",
+                    "video_note": "Кружки"}
+PERIODS = {
+    "today": "сегодня",
+    "week": "неделя",
+    "month": "месяц",
+    "year": "год",
+    "all": "всё время",
+}
+TAGS_PAGE_SIZE = 10
+
+_search_params: dict[int, dict] = {}
+
+
+def _params(chat_id: int) -> dict:
+    p = _search_params.get(chat_id)
+    if p is None:
+        p = _search_params[chat_id] = {"query": None, "types": [], "tags": [], "period": "all"}
+    return p
+
+
+def _reset_params(chat_id: int) -> None:
+    _search_params.pop(chat_id, None)
+
+
+async def _since(chat_id: int, period: str) -> str | None:
+    """Начало периода в UTC в формате created_at."""
+    if period not in ("today", "week", "month", "year"):
+        return None
+    tz = await _user_tz(chat_id)
+    now = datetime.now(tz)
+    if period == "today":
+        start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    else:
+        start = now - timedelta(days={"week": 7, "month": 30, "year": 365}[period])
+    return start.astimezone(pytz.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _filters_lines(p: dict, only_set: bool) -> list:
+    """Строки с текущими запросом и фильтрами (only_set — только заданные)."""
+    lines = []
+    if p["query"] or not only_set:
+        lines += ["🔤 Запрос: ", Bold(f"«{_cut(p['query'], 100)}»") if p["query"] else "не задан", "\n"]
+    if p["types"] or not only_set:
+        types = ", ".join(f"{TYPE_EMOJI[t]} {SEARCH_TYPE_NAME[t]}" for t in p["types"]) or "все"
+        lines.append(f"📄 Тип: {types}\n")
+    if p["tags"] or not only_set:
+        lines.append(f"🏷 Теги: {_cut(_tags_str(p['tags']), 200) or 'любые'}\n")
+    if p["period"] != "all" or not only_set:
+        lines.append(f"📅 Период: {PERIODS.get(p['period'], 'всё время')}\n")
+    return lines
+
+
+def _search_screen(chat_id: int, warn: str | None = None) -> tuple[Text, InlineKeyboardMarkup]:
+    p = _params(chat_id)
+    parts = [
+        "🔍 ", Bold("Поиск по архиву"), "\n\n",
+        "Пришли слово или фразу — ищу в названиях и тексте заметок.\n",
+        Italic("Можно без запроса: отметь фильтры и жми «🔎 Показать»."), "\n\n",
+        *_filters_lines(p, only_set=False),
+    ]
+    if warn:
+        parts += ["\n", warn]
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="📄 Тип", callback_data="srch_types"),
+            InlineKeyboardButton(text="🏷 Теги", callback_data="srch_tags:0"),
+        ],
+        [
+            InlineKeyboardButton(text="📅 Период", callback_data="srch_period"),
+            InlineKeyboardButton(text="🧹 Сбросить", callback_data="srch_reset"),
+        ],
+        [
+            InlineKeyboardButton(text="🔎 Показать", callback_data="srch_page:0"),
+            InlineKeyboardButton(text="➖", callback_data="idea_noop"),
+        ],
+        _nav_row(),
+    ])
+    return Text(*parts), kb
+
+
+async def _open_search(call: CallbackQuery, state: FSMContext, warn: str | None = None) -> None:
+    """Экран поиска в этом сообщении + ждём текст запроса."""
+    await state.clear()
+    await state.set_state(ArchiveSearch.query)
+    await state.update_data(screen_id=call.message.message_id)
+    content, kb = _search_screen(call.message.chat.id, warn)
+    await _edit(call.message, *content.render(), kb)
+
+
+@router.callback_query(F.data == "idea_search")
+async def cb_idea_search(call: CallbackQuery, state: FSMContext):
+    await call.answer()
+    await _open_search(call, state)
+
+
+@router.callback_query(F.data == "srch_new")
+async def cb_search_new(call: CallbackQuery, state: FSMContext):
+    _reset_params(call.message.chat.id)
+    await call.answer()
+    await _open_search(call, state)
+
+
+@router.callback_query(F.data == "srch_reset")
+async def cb_search_reset(call: CallbackQuery, state: FSMContext):
+    _reset_params(call.message.chat.id)
+    await call.answer("🧹 Запрос и фильтры сброшены")
+    await _open_search(call, state)
+
+
+@router.message(ArchiveSearch.query, _not_command)
+async def search_query_input(message: Message, state: FSMContext):
+    chat_id = message.chat.id
+    await _drop(message)
+    data = await state.get_data()
+    query = (message.text or "").strip()
+    if not query:
+        content, kb = _search_screen(chat_id, "⚠️ Запрос — только текстом.")
+        await _show_screen_raw(message.bot, chat_id, data.get("screen_id"), *content.render(), kb)
+        return
+    _params(chat_id)["query"] = query[:200]
+    text, entities, kb = await _render_search_results(chat_id, 0)
+    await _show_screen_raw(message.bot, chat_id, data.get("screen_id"), text, entities, kb)
+
+
+# ── Тип ──────────────────────────────────────────────────
+
+def _types_screen(chat_id: int) -> tuple[Text, InlineKeyboardMarkup]:
+    selected = _params(chat_id)["types"]
+    buttons = [
+        InlineKeyboardButton(
+            text=f"{'✅ ' if t in selected else ''}{TYPE_EMOJI[t]} {SEARCH_TYPE_NAME[t]}",
+            callback_data=f"srch_type:{t}",
+        )
+        for t in SEARCH_TYPES
+    ]
+    rows = _grid(buttons)
+    rows.append([
+        InlineKeyboardButton(text="🧹 Все типы", callback_data="srch_types_clear"),
+        InlineKeyboardButton(text="⬅️ Назад к поиску", callback_data="idea_search"),
+    ])
+    text = Text("📄 ", Bold("Тип заметок"), "\n\n",
+                "Отметь один или несколько. Ничего не отмечено — ищу во всех.")
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.callback_query(F.data == "srch_types")
+async def cb_search_types(call: CallbackQuery):
+    await call.answer()
+    content, kb = _types_screen(call.message.chat.id)
+    await _edit(call.message, *content.render(), kb)
+
+
+@router.callback_query(F.data.startswith("srch_type:"))
+async def cb_search_type_toggle(call: CallbackQuery):
+    t = call.data.split(":", 1)[1]
+    if t in SEARCH_TYPES:
+        types = _params(call.message.chat.id)["types"]
+        if t in types:
+            types.remove(t)
+        else:
+            types.append(t)
+    await call.answer()
+    content, kb = _types_screen(call.message.chat.id)
+    await _edit(call.message, *content.render(), kb)
+
+
+@router.callback_query(F.data == "srch_types_clear")
+async def cb_search_types_clear(call: CallbackQuery):
+    _params(call.message.chat.id)["types"] = []
+    await call.answer()
+    content, kb = _types_screen(call.message.chat.id)
+    await _edit(call.message, *content.render(), kb)
+
+
+# ── Теги ─────────────────────────────────────────────────
+
+async def _tags_filter_screen(chat_id: int, page: int) -> tuple[Text, InlineKeyboardMarkup]:
+    counts = await db.get_tag_counts(chat_id)
+    selected = _params(chat_id)["tags"]
+    if not counts:
+        return (Text("🏷 ", Bold("Теги"), "\n\n", "У заметок пока нет тегов."),
+                InlineKeyboardMarkup(inline_keyboard=[[
+                    InlineKeyboardButton(text="⬅️ Назад к поиску", callback_data="idea_search")]]))
+
+    pages = math.ceil(len(counts) / TAGS_PAGE_SIZE)
+    page = min(max(page, 0), pages - 1)
+    start = page * TAGS_PAGE_SIZE
+    buttons = [
+        InlineKeyboardButton(
+            text=f"{'✅ ' if tag in selected else ''}#{_cut(tag, 20)} ({n})",
+            # индекс в общем списке: сам тег может не влезть в 64 байта callback_data
+            callback_data=f"srch_tag:{page}:{start + i}",
+        )
+        for i, (tag, n) in enumerate(counts[start:start + TAGS_PAGE_SIZE])
+    ]
+    rows = _grid(buttons)
+    if pages > 1:
+        pager = []
+        if page > 0:
+            pager.append(InlineKeyboardButton(text="◀️", callback_data=f"srch_tags:{page - 1}"))
+        pager.append(InlineKeyboardButton(text=f"{page + 1} / {pages}", callback_data="idea_noop"))
+        if page < pages - 1:
+            pager.append(InlineKeyboardButton(text="▶️", callback_data=f"srch_tags:{page + 1}"))
+        rows.append(pager)
+    rows.append([
+        InlineKeyboardButton(text="🧹 Любые теги", callback_data=f"srch_tags_clear:{page}"),
+        InlineKeyboardButton(text="⬅️ Назад к поиску", callback_data="idea_search"),
+    ])
+    text = Text("🏷 ", Bold("Теги"), "\n\n",
+                "Отметь один или несколько — найду заметки, где есть ", Bold("любой"),
+                " из них. Ничего не отмечено — теги не важны.")
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _page_arg(data: str, index: int = 1) -> int:
+    try:
+        return int(data.split(":")[index])
+    except (IndexError, ValueError):
+        return 0
+
+
+@router.callback_query(F.data.startswith("srch_tags:"))
+async def cb_search_tags(call: CallbackQuery):
+    await call.answer()
+    content, kb = await _tags_filter_screen(call.message.chat.id, _page_arg(call.data))
+    await _edit(call.message, *content.render(), kb)
+
+
+@router.callback_query(F.data.startswith("srch_tag:"))
+async def cb_search_tag_toggle(call: CallbackQuery):
+    chat_id = call.message.chat.id
+    page, index = _page_arg(call.data, 1), _page_arg(call.data, 2)
+    counts = await db.get_tag_counts(chat_id)
+    if 0 <= index < len(counts):
+        tag = counts[index][0]
+        tags = _params(chat_id)["tags"]
+        if tag in tags:
+            tags.remove(tag)
+        else:
+            tags.append(tag)
+    await call.answer()
+    content, kb = await _tags_filter_screen(chat_id, page)
+    await _edit(call.message, *content.render(), kb)
+
+
+@router.callback_query(F.data.startswith("srch_tags_clear:"))
+async def cb_search_tags_clear(call: CallbackQuery):
+    _params(call.message.chat.id)["tags"] = []
+    await call.answer()
+    content, kb = await _tags_filter_screen(call.message.chat.id, _page_arg(call.data))
+    await _edit(call.message, *content.render(), kb)
+
+
+# ── Период ───────────────────────────────────────────────
+
+@router.callback_query(F.data == "srch_period")
+async def cb_search_period(call: CallbackQuery):
+    await call.answer()
+    current = _params(call.message.chat.id)["period"]
+    buttons = [
+        InlineKeyboardButton(text=f"{'✅ ' if key == current else ''}{name.capitalize()}",
+                             callback_data=f"srch_per:{key}")
+        for key, name in PERIODS.items()
+    ]
+    rows = _grid(buttons)
+    rows.append([InlineKeyboardButton(text="⬅️ Назад к поиску", callback_data="idea_search")])
+    text = Text("📅 ", Bold("Период"), "\n\n", "За какое время искать заметки?")
+    await _edit(call.message, *text.render(), InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+@router.callback_query(F.data.startswith("srch_per:"))
+async def cb_search_period_set(call: CallbackQuery, state: FSMContext):
+    key = call.data.split(":", 1)[1]
+    if key in PERIODS:
+        _params(call.message.chat.id)["period"] = key
+    await call.answer()
+    await _open_search(call, state)
+
+
+# ── Результаты ───────────────────────────────────────────
+
+async def _render_search_results(chat_id: int, page: int):
+    """→ (text, entities, keyboard) страницы результатов поиска."""
+    p = _params(chat_id)
+    since = await _since(chat_id, p["period"])
+    page = max(page, 0)
+    items, total = await db.search_page(chat_id, query=p["query"], types=p["types"] or None,
+                                        tags=p["tags"] or None, since=since,
+                                        offset=page * PAGE_SIZE, limit=PAGE_SIZE)
+    pages = max(math.ceil(total / PAGE_SIZE), 1)
+    if total and page > pages - 1:
+        # страница опустела (например, после удаления) — показываем последнюю
+        page = pages - 1
+        items, total = await db.search_page(chat_id, query=p["query"], types=p["types"] or None,
+                                            tags=p["tags"] or None, since=since,
+                                            offset=page * PAGE_SIZE, limit=PAGE_SIZE)
+
+    filters = _filters_lines(p, only_set=True)
+    if total:
+        lines = ["🔍 ", Bold("Результаты поиска"), f" (найдено {total})\n"]
+    else:
+        lines = ["🔍 ", Bold("Ничего не найдено"), "🙄\n"]
+    if filters:
+        lines += ["\n", *filters]
+    lines.append("\n")
+    tz = await _user_tz(chat_id)
+    for item in items:
+        lines += _list_entry(item, tz)
+
+    rows = _grid([_item_button(item, f"s{page}") for item in items])
+    if pages > 1:
+        pager = []
+        if page > 0:
+            pager.append(InlineKeyboardButton(text="◀️", callback_data=f"srch_page:{page - 1}"))
+        pager.append(InlineKeyboardButton(text=f"{page + 1} / {pages}", callback_data="idea_noop"))
+        if page < pages - 1:
+            pager.append(InlineKeyboardButton(text="▶️", callback_data=f"srch_page:{page + 1}"))
+        rows.append(pager)
+    rows.append([
+        InlineKeyboardButton(text="⚙️ Фильтры", callback_data="idea_search"),
+        InlineKeyboardButton(text="🔍 Новый поиск", callback_data="srch_new"),
+    ])
+    rows.append(_nav_row())
+    text, entities = Text(*lines).render()
+    return text, entities, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.callback_query(F.data.startswith("srch_page:"))
+async def cb_search_page(call: CallbackQuery, state: FSMContext):
+    await call.answer()
+    # на экране результатов тоже можно прислать новый запрос
+    await state.clear()
+    await state.set_state(ArchiveSearch.query)
+    await state.update_data(screen_id=call.message.message_id)
+    await _show_back(call.message, call.message.chat.id, f"s{_page_arg(call.data)}")
+
+
+# ──────────────────────────────────────────────────────────
+# /save
 # ──────────────────────────────────────────────────────────
 
 @router.message(Command("save"))
@@ -1377,36 +1752,3 @@ async def cmd_save(message: Message):
         "• /idea — заметка с текстом (можно с вложением), названием и тегами\n\n",
         Italic("Теги к вложению — в подписи: «отчёт Q3 #работа #финансы»"),
     ).as_kwargs())
-
-
-@router.message(Command("find"))
-async def cmd_find(message: Message):
-    parts = message.text.split(maxsplit=1)
-    if len(parts) < 2:
-        await message.answer(**Text(
-            "🔍 ", Bold("Поиск по архиву"), "\n\n",
-            "Использование: /find <запрос>\n",
-            "Пример: ", Code("/find vps"), " или ", Code("/find #работа"),
-        ).as_kwargs())
-        return
-
-    query = parts[1].strip()
-    tags = [t.lstrip("#").lower() for t in query.split() if t.startswith("#") and len(t) > 1]
-    text_query = " ".join(w for w in query.split() if not w.startswith("#")) or None
-
-    items = await db.search_items(chat_id=message.chat.id, query=text_query, tags=tags or None)
-    if not items:
-        await message.answer(**Text(f"🔍 По запросу «{query}» ничего не найдено.🙄").as_kwargs())
-        return
-
-    tz = await _user_tz(message.chat.id)
-    lines = ["🔍 ", Bold(f"Найдено: {len(items)}"), "\n\n"]
-    for item in items[:10]:
-        lines += _list_entry(item, tz)
-    rows = _grid([_item_button(item, 0) for item in items[:10]])
-    if len(items) > 10:
-        lines += ["\n", Italic(f"Показаны первые 10 из {len(items)}.")]
-    rows.append(_nav_row())
-
-    await message.answer(reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
-                         **Text(*lines).as_kwargs())

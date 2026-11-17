@@ -253,6 +253,70 @@ async def search_items(
     return [_row_to_item(r) for r in rows]
 
 
+def _search_where(chat_id: int, query: str | None, types: list | None,
+                  tags: list | None, since: str | None) -> tuple[str, list]:
+    where = "chat_id = ? AND is_deleted = 0"
+    params: list = [chat_id]
+    if query:
+        pattern = f"%{_like_escape(query.lower())}%"
+        where += (" AND (py_lower(title) LIKE ? ESCAPE '\\'"
+                  " OR py_lower(text) LIKE ? ESCAPE '\\')")
+        params += [pattern, pattern]
+    if types:
+        where += f" AND type IN ({', '.join('?' * len(types))})"
+        params += list(types)
+    if tags:
+        tags = [t.lower() for t in tags]
+        where += (" AND EXISTS (SELECT 1 FROM json_each(archive_items.tags)"
+                  f" WHERE py_lower(json_each.value) IN ({', '.join('?' * len(tags))}))")
+        params += tags
+    if since:
+        where += " AND created_at >= ?"
+        params.append(since)
+    return where, params
+
+
+async def search_page(
+    chat_id: int,
+    query: str = None,
+    types: list = None,
+    tags: list = None,
+    since: str = None,
+    offset: int = 0,
+    limit: int = 8,
+) -> tuple[list[dict], int]:
+    """
+    Поиск с фильтрами, постранично. → (заметки страницы, всего найдено).
+    query — в названии и тексте без учёта регистра; types — любой из типов;
+    tags — любой из тегов; since — 'YYYY-MM-DD HH:MM:SS' в UTC (created_at >=).
+    """
+    where, params = _search_where(chat_id, query, types, tags, since)
+    async with get_db() as db:
+        async with db.execute(f"SELECT COUNT(*) FROM archive_items WHERE {where}", params) as cur:
+            total = (await cur.fetchone())[0]
+        async with db.execute(
+            f"SELECT {_COLUMNS} FROM archive_items WHERE {where} ORDER BY id DESC LIMIT ? OFFSET ?",
+            (*params, limit, offset),
+        ) as cur:
+            rows = await cur.fetchall()
+    return [_row_to_item(r) for r in rows], total
+
+
+async def get_tag_counts(chat_id: int) -> list[tuple[str, int]]:
+    """Все теги пользователя со счётчиком заметок: [('vps', 5), ...], частые сверху."""
+    sql = """
+        SELECT json_each.value AS tag, COUNT(*) AS n
+        FROM archive_items, json_each(archive_items.tags)
+        WHERE archive_items.chat_id = ? AND archive_items.is_deleted = 0
+        GROUP BY json_each.value
+        ORDER BY n DESC, tag
+    """
+    async with get_db() as db:
+        async with db.execute(sql, (chat_id,)) as cur:
+            rows = await cur.fetchall()
+    return [(r[0], r[1]) for r in rows]
+
+
 async def delete_item(item_id: int, chat_id: int) -> bool:
     """Мягкое удаление элемента (помечает как is_deleted = 1)"""
     async with get_db() as db:
