@@ -2,14 +2,18 @@
 Личный архив: заметки, идеи, вложения.
 
 «📝 Новая заметка» / /idea — создание в один экран:
-    1. текст и/или вложение (длинный текст — несколькими сообщениями),
+    1. текст и/или файлы (длинный текст — несколькими сообщениями, файлы — можно альбомом),
     2. название,
     3. теги (или «Без тегов»).
   Каждое присланное сообщение Шиноа забирает в заметку и удаляет из чата,
   а экран создания редактирует на месте. Отмена — кнопкой.
 Фото/видео/голосовое/аудио/документ, присланные вне шагов, сохраняются сразу
-(теги — #хэштегами в подписи).
-«📂 Все заметки» — список по 8 штук на странице.
+(теги — #хэштегами в подписи), альбом — одной заметкой.
+«📂 Все заметки» — список по 8 штук на странице, кнопки по две в ряд.
+Карточка: ✏️ Редактировать | 🗑 Удалить; файлы заметки — ниже, каждый
+отдельным сообщением с «Закрыть». Файлов в заметке может быть несколько
+(таблица archive_files).
+Редактирование — раздельно: текст / название / теги / файлы (см. EditNote).
 /find — поиск по архиву, просто число — открыть заметку с таким номером.
 
 Текст хранится вместе с оформлением (entities) и отправляется обратно через
@@ -43,7 +47,7 @@ router = Router()
 PAGE_SIZE = 8
 TITLE_MAX = 200           # длина названия при сохранении
 LIST_TITLE_MAX = 60       # в тексте списка
-BUTTON_TITLE_MAX = 40     # на кнопке списка
+BUTTON_TITLE_MAX = 24     # на кнопке списка (две кнопки в ряд)
 SAVED_PREVIEW = 300       # превью текста на экране «Заметка сохранена»
 
 
@@ -189,6 +193,22 @@ def _nav_row() -> list[InlineKeyboardButton]:
     ]
 
 
+def _grid(buttons: list[InlineKeyboardButton]) -> list[list[InlineKeyboardButton]]:
+    """Кнопки по две в ряд; у нечётной последней — заглушка ➖ для ровной сетки."""
+    rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+    if rows and len(rows[-1]) == 1:
+        rows[-1].append(InlineKeyboardButton(text="➖", callback_data="idea_noop"))
+    return rows
+
+
+def _item_button(item: dict, list_page: int) -> InlineKeyboardButton:
+    emoji = TYPE_EMOJI.get(item["type"], "📌")
+    return InlineKeyboardButton(
+        text=f"{emoji} {_cut(_title(item), BUTTON_TITLE_MAX)}",
+        callback_data=f"view_item:{item['id']}:{list_page}",
+    )
+
+
 def _close_kb() -> InlineKeyboardMarkup:
     # close_message обрабатывается в handlers/list_tasks.py (delete_or_stub)
     return InlineKeyboardMarkup(inline_keyboard=[
@@ -236,17 +256,13 @@ async def _render_list(chat_id: int, page: int):
     items = await db.get_items_page(chat_id, page * PAGE_SIZE, PAGE_SIZE)
 
     lines = ["📂 ", Bold("Твои заметки"), f" (всего {total})\n"]
-    rows = []
     for item in items:
         emoji = TYPE_EMOJI.get(item["type"], "📌")
         tags = _tags_str(item.get("tags"))
         lines += ["\n", f"{emoji} ", Bold(_cut(_title(item), LIST_TITLE_MAX))]
         if tags:
             lines += ["  ", tags]
-        rows.append([InlineKeyboardButton(
-            text=f"{emoji} {_cut(_title(item), BUTTON_TITLE_MAX)}",
-            callback_data=f"view_item:{item['id']}:{page}",
-        )])
+    rows = _grid([_item_button(item, page) for item in items])
 
     if pages > 1:
         pager = []
@@ -290,9 +306,29 @@ async def cb_idea_noop(call: CallbackQuery):
     await call.answer()
 
 
+@router.callback_query(F.data == "idea_search")
+async def cb_idea_search(call: CallbackQuery):
+    # Экран поиска с фильтрами — следующий патч
+    await call.answer("🚧 Поиск с фильтрами в разработке. Пока работает команда /find", show_alert=True)
+
+
 # ──────────────────────────────────────────────────────────
 # Карточка заметки
 # ──────────────────────────────────────────────────────────
+
+def _files_label(files: list[dict]) -> str:
+    """«🖼 Фото» для одного файла, «📎 Файлов: 3 (🖼×2 🎬×1)» для нескольких."""
+    if not files:
+        return ""
+    if len(files) == 1:
+        t = files[0]["type"]
+        return f"{TYPE_EMOJI.get(t, '📎')} {TYPE_NAME.get(t, 'Файл')}"
+    counts: dict[str, int] = {}
+    for f in files:
+        counts[f["type"]] = counts.get(f["type"], 0) + 1
+    detail = " ".join(f"{TYPE_EMOJI.get(t, '📎')}×{n}" for t, n in counts.items())
+    return f"📎 Файлов: {len(files)} ({detail})"
+
 
 def _card_header(item: dict, date: str) -> Text:
     emoji = TYPE_EMOJI.get(item["type"], "📌")
@@ -301,8 +337,9 @@ def _card_header(item: dict, date: str) -> Text:
     tags = _tags_str(item.get("tags"))
     if tags:
         parts.append(f"   🏷 {tags}")
-    if item["type"] in MEDIA_TYPES:
-        parts += ["\n", f"📎 {TYPE_NAME.get(item['type'], 'Вложение')}"]
+    files_label = _files_label(item.get("files") or [])
+    if files_label:
+        parts += ["\n", files_label]
     parts.append("\n\n")
     if not item.get("text"):
         parts.append(Italic("Текста нет"))
@@ -334,26 +371,25 @@ async def _render_card(item: dict, chat_id: int, list_page: int, part: int):
             pager.append(InlineKeyboardButton(
                 text="▶️", callback_data=f"view_item:{item_id}:{list_page}:{part + 1}"))
         rows.append(pager)
-    if item["type"] in MEDIA_TYPES and item.get("file_id"):
-        rows.append([InlineKeyboardButton(text="📎 Показать вложение",
-                                          callback_data=f"item_media:{item_id}")])
     rows.append([
-        InlineKeyboardButton(text="⬅️ К списку заметок", callback_data=f"idea_page:{list_page}"),
+        InlineKeyboardButton(text="✏️ Редактировать", callback_data=f"edit_item:{item_id}:{list_page}"),
         InlineKeyboardButton(text="🗑 Удалить", callback_data=f"delete_item:{item_id}:{list_page}"),
     ])
-    rows.append([InlineKeyboardButton(text="🏠 На главную", callback_data="start_main")])
+    rows.append([
+        InlineKeyboardButton(text="⬅️ К списку заметок", callback_data=f"idea_page:{list_page}"),
+        InlineKeyboardButton(text="🏠 На главную", callback_data="start_main"),
+    ])
     return text, entities, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-async def _send_media(bot: Bot, chat_id: int, item: dict) -> bool:
-    """Отдельное сообщение с вложением заметки и кнопкой «Закрыть»."""
-    file_id = item.get("file_id")
-    if not file_id:
-        return False
-    emoji = TYPE_EMOJI.get(item["type"], "📌")
-    caption = Text(f"{emoji} ", Bold(_cut(_title(item), 900)), "  ", Code(f"[#{item['id']}]"))
-    kw = caption.as_kwargs(text_key="caption", entities_key="caption_entities")
-    kb = _close_kb()
+async def _send_file(bot: Bot, chat_id: int, item: dict, f: dict, index: int, total: int,
+                     kb: InlineKeyboardMarkup) -> int | None:
+    """Один файл заметки отдельным сообщением. → message_id или None."""
+    emoji = TYPE_EMOJI.get(f["type"], "📎")
+    head = [f"{emoji} ", Bold(_cut(_title(item), 900)), "  ", Code(f"[#{item['id']}]")]
+    if total > 1:
+        head.append(f"  ·  файл {index}/{total}")
+    kw = Text(*head).as_kwargs(text_key="caption", entities_key="caption_entities")
     senders = {
         "photo": (bot.send_photo, "photo"),
         "video": (bot.send_video, "video"),
@@ -363,18 +399,25 @@ async def _send_media(bot: Bot, chat_id: int, item: dict) -> bool:
         "document": (bot.send_document, "document"),
     }
     try:
-        if item["type"] == "video_note":
+        if f["type"] == "video_note":
             # у кружков подписи не бывает
-            await bot.send_video_note(chat_id, video_note=file_id, reply_markup=kb)
-        elif item["type"] in senders:
-            method, key = senders[item["type"]]
-            await method(chat_id, **{key: file_id}, reply_markup=kb, **kw)
+            msg = await bot.send_video_note(chat_id, video_note=f["file_id"], reply_markup=kb)
+        elif f["type"] in senders:
+            method, key = senders[f["type"]]
+            msg = await method(chat_id, **{key: f["file_id"]}, reply_markup=kb, **kw)
         else:
-            return False
-        return True
+            return None
+        return msg.message_id
     except TelegramBadRequest as e:
-        logger.warning("Архив: не удалось отправить вложение #%s: %s", item["id"], e)
-        return False
+        logger.warning("Архив: не удалось отправить файл %s заметки #%s: %s", f.get("id"), item["id"], e)
+        return None
+
+
+async def _send_files(bot: Bot, chat_id: int, item: dict) -> None:
+    """Все файлы заметки ниже карточки — каждый отдельным сообщением с «Закрыть»."""
+    files = item.get("files") or []
+    for i, f in enumerate(files, 1):
+        await _send_file(bot, chat_id, item, f, i, len(files), _close_kb())
 
 
 def _parse_view(data: str) -> tuple[int, int, int | None]:
@@ -405,14 +448,15 @@ async def cb_view_item(call: CallbackQuery, state: FSMContext):
     text, entities, kb = await _render_card(item, chat_id, list_page, part or 0)
     await _edit(call.message, text, entities, kb)
 
-    # Открытие из списка (без номера части) — вложение сразу ниже отдельным
-    # сообщением. Листание частей текста его повторно не присылает.
-    if part is None and item["type"] in MEDIA_TYPES:
-        await _send_media(call.bot, chat_id, item)
+    # Открытие карточки (без номера части) — файлы сразу ниже отдельными
+    # сообщениями. Листание частей текста их повторно не присылает.
+    if part is None:
+        await _send_files(call.bot, chat_id, item)
 
 
 @router.callback_query(F.data.startswith("item_media:"))
 async def cb_item_media(call: CallbackQuery):
+    """Кнопка «📎 Показать вложение» со старых карточек (до патча 0002)."""
     try:
         item_id = int(call.data.split(":")[1])
     except (IndexError, ValueError):
@@ -422,10 +466,8 @@ async def cb_item_media(call: CallbackQuery):
     if not item:
         await call.answer("⚠️ Заметка не найдена или была удалена🙄", show_alert=True)
         return
-    if await _send_media(call.bot, call.message.chat.id, item):
-        await call.answer()
-    else:
-        await call.answer("⚠️ Не удалось отправить вложение", show_alert=True)
+    await call.answer()
+    await _send_files(call.bot, call.message.chat.id, item)
 
 
 # ──────────────────────────────────────────────────────────
@@ -496,8 +538,7 @@ async def handle_just_number(message: Message):
     await _drop(message)
     text, entities, kb = await _render_card(item, chat_id, 0, 0)
     await message.answer(text=text, entities=entities, parse_mode=None, reply_markup=kb)
-    if item["type"] in MEDIA_TYPES:
-        await _send_media(message.bot, chat_id, item)
+    await _send_files(message.bot, chat_id, item)
 
 
 # ──────────────────────────────────────────────────────────
@@ -511,11 +552,12 @@ def _pieces_summary(data: dict) -> tuple[int, int]:
 
 def _content_screen(data: dict) -> tuple[Text, InlineKeyboardMarkup]:
     count, length = _pieces_summary(data)
-    media = data.get("media")
+    media = data.get("media") or []
     parts = [
         "📝 ", Bold("Новая заметка"), "\n\n",
-        "1️⃣ Пришли ", Bold("текст"), " и/или ", Bold("вложение"),
-        ": фото, видео, голосовое, аудио, документ. Оформление и блоки кода сохранятся.\n",
+        "1️⃣ Пришли ", Bold("текст"), " и/или ", Bold("файлы"),
+        ": фото, видео, голосовое, аудио, документ (можно альбомом). "
+        "Оформление и блоки кода сохранятся.\n",
         Italic("Длинный текст можно прислать несколькими сообщениями — я соберу их в одну заметку."),
     ]
     if count or media:
@@ -523,8 +565,7 @@ def _content_screen(data: dict) -> tuple[Text, InlineKeyboardMarkup]:
         if count:
             parts.append(f"\n• текст — {count} {_plural(count, 'часть', 'части', 'частей')}, {length} симв.")
         if media:
-            parts.append(f"\n• вложение — {TYPE_EMOJI.get(media['type'], '📎')} "
-                         f"{TYPE_NAME.get(media['type'], 'Вложение')}")
+            parts.append(f"\n• {_files_label(media)}")
         parts += ["\n\n", "Когда всё отправлено — жми ", Bold("«➡️ Далее»"), "."]
     if data.get("warn"):
         parts += ["\n\n", data["warn"]]
@@ -595,7 +636,7 @@ async def _show_screen(bot: Bot, chat_id: int, state: FSMContext,
 async def _start_new(bot: Bot, chat_id: int, state: FSMContext, screen_id: int | None):
     await state.clear()
     await state.set_state(SaveIdea.content)
-    await state.update_data(screen_id=screen_id, pieces=[], media=None, warn=None)
+    await state.update_data(screen_id=screen_id, pieces=[], media=[], warn=None)
     content, kb = _content_screen(await state.get_data())
     await _show_screen(bot, chat_id, state, content, kb)
 
@@ -618,7 +659,7 @@ async def idea_content(message: Message, state: FSMContext):
     async with _lock(chat_id):
         data = await state.get_data()
         pieces = list(data.get("pieces") or [])
-        media = data.get("media")
+        media = list(data.get("media") or [])
         warn = None
 
         found = _extract_media(message)
@@ -628,9 +669,10 @@ async def idea_content(message: Message, state: FSMContext):
             text, entities = message.caption, message.caption_entities
 
         if found:
-            if media:
-                warn = "ℹ️ В заметке может быть одно вложение — заменила на новое."
-            media = found
+            # message_id — чтобы файлы альбома, обработанные параллельно,
+            # сохранились в том порядке, в котором их прислали
+            media.append({"type": found["type"], "file_id": found["file_id"],
+                          "message_id": message.message_id})
         if text:
             pieces.append({
                 "message_id": message.message_id,
@@ -699,29 +741,29 @@ async def _finish(bot: Bot, chat_id: int, state: FSMContext, tags: list[str]) ->
     text, entities = af.join_pieces(
         [(p["text"], af.entities_from_dicts(p["entities"])) for p in pieces]
     )
-    media = data.get("media")
+    media = sorted(data.get("media") or [], key=lambda m: m["message_id"])
     title = data.get("title") or "Без названия"
 
     item_id = await db.save_item(
         chat_id=chat_id,
-        item_type=media["type"] if media else "idea",
+        item_type=media[0]["type"] if media else "idea",
         title=title,
         text=text or None,
         entities=af.entities_to_json(entities),
-        file_id=media["file_id"] if media else None,
         tags=tags,
+        files=media,
     )
     screen_id = data.get("screen_id")
     await state.clear()
 
-    emoji = TYPE_EMOJI.get(media["type"], "📎") if media else "💡"
+    emoji = TYPE_EMOJI.get(media[0]["type"], "📎") if media else "💡"
     head = Text(
         f"{emoji} ", Bold("Заметка сохранена!"), "  ", Code(f"[#{item_id}]"), "\n\n",
         "📌 ", Bold(_cut(title, TITLE_MAX)), "\n",
     ).render()
     tail_parts = ["\n", f"🏷 {_tags_str(tags) or 'без тегов'}"]
     if media:
-        tail_parts.append(f"\n📎 {TYPE_NAME.get(media['type'], 'Вложение')}")
+        tail_parts.append(f"\n{_files_label(media)}")
     body = af.preview(text, entities, SAVED_PREVIEW) if text else ("", [])
     message_text, message_entities = af.concat(af.concat(head, body), Text(*tail_parts).render())
 
@@ -744,6 +786,12 @@ async def _finish(bot: Bot, chat_id: int, state: FSMContext, tags: list[str]) ->
 # Вложения вне шагов — сохраняются сразу
 # ──────────────────────────────────────────────────────────
 
+# Альбом приходит пачкой отдельных сообщений с общим media_group_id —
+# собираем их и сохраняем одной заметкой, когда пачка закончилась.
+ALBUM_WAIT = 1.5  # сек тишины после последнего файла альбома
+_albums: dict[tuple[int, str], dict] = {}
+
+
 @router.message(
     StateFilter(None),
     F.photo | F.video | F.animation | F.voice | F.audio | F.video_note | F.document,
@@ -752,30 +800,552 @@ async def handle_media(message: Message):
     media = _extract_media(message)
     if not media:
         raise SkipHandler()
-    caption = message.caption or ""
+    media["message_id"] = message.message_id
+
+    if not message.media_group_id:
+        await _autosave(message.bot, message.chat.id, [media], message.caption or "")
+        return
+
+    key = (message.chat.id, message.media_group_id)
+    album = _albums.setdefault(key, {"media": [], "caption": "", "task": None})
+    album["media"].append(media)
+    if message.caption:
+        album["caption"] = message.caption
+    if album["task"]:
+        album["task"].cancel()
+    album["task"] = asyncio.create_task(_flush_album(message.bot, key))
+
+
+async def _flush_album(bot: Bot, key: tuple[int, str]) -> None:
+    try:
+        await asyncio.sleep(ALBUM_WAIT)
+    except asyncio.CancelledError:
+        return
+    album = _albums.pop(key, None)
+    if album:
+        await _autosave(bot, key[0], album["media"], album["caption"])
+
+
+async def _autosave(bot: Bot, chat_id: int, media: list[dict], caption: str) -> None:
+    media = sorted(media, key=lambda m: m["message_id"])
+    first = media[0]
     tags = _extract_tags(caption)
     clean = _clean_caption(caption)
 
-    if media["type"] in ("photo", "video", "animation", "video_note"):
+    if first["type"] in ("photo", "video", "animation", "video_note"):
         # у картинок/видео название — подпись (как было раньше)
-        title, text = clean or TYPE_NAME[media["type"]], None
+        title, text = clean or TYPE_NAME[first["type"]], None
+        if len(media) > 1 and not clean:
+            title = "Альбом"
     else:
         # у файлов название — имя файла, подпись — текстом заметки
-        title, text = media["name"] or TYPE_NAME[media["type"]], clean or None
+        title, text = first["name"] or TYPE_NAME[first["type"]], clean or None
 
     item_id = await db.save_item(
-        chat_id=message.chat.id,
-        item_type=media["type"],
+        chat_id=chat_id,
+        item_type=first["type"],
         title=_cut(title, TITLE_MAX),
         text=text,
-        file_id=media["file_id"],
         tags=tags,
+        files=media,
     )
-    parts = [f"✅ Сохранено: {TYPE_EMOJI[media['type']]} {TYPE_NAME[media['type']]}  ",
-             Code(f"[#{item_id}]")]
+    parts = [f"✅ Сохранено: {_files_label(media)}  ", Code(f"[#{item_id}]")]
     if tags:
         parts.append(f" {_tags_str(tags)}")
-    await message.answer(**Text(*parts).as_kwargs())
+    await bot.send_message(chat_id, **Text(*parts).as_kwargs())
+
+
+# ──────────────────────────────────────────────────────────
+# Редактирование заметки (ID не меняется)
+#
+# Меню: 📝 Текст | 📌 Название / 🏷 Теги | 📎 Файлы / ⬅️ Назад в заметки | 🏠
+# Каждый раздел сохраняется отдельно и возвращает в меню. В разделе «Файлы»
+# каждый файл присылается отдельным сообщением с «Удалить | Закрыть», и выйти
+# из раздела нельзя, пока на каждом из них не нажата одна из кнопок.
+# ──────────────────────────────────────────────────────────
+
+class EditNote(StatesGroup):
+    menu = State()
+    text = State()
+    title = State()
+    tags = State()
+    files = State()
+
+
+def _edit_menu_screen(item: dict, data: dict) -> tuple[Text, InlineKeyboardMarkup]:
+    text_len = af.utf16_len(item.get("text") or "")
+    parts = [
+        "✏️ ", Bold("Редактирование"), "  ", Code(f"[#{item['id']}]"), "\n\n",
+        "📌 ", Bold(_cut(_title(item), TITLE_MAX)), "\n",
+        f"🏷 {_tags_str(item.get('tags')) or 'без тегов'}\n",
+        f"📝 {f'текст — {text_len} симв.' if text_len else 'текста нет'}\n",
+        _files_label(item.get("files") or []) or "📎 файлов нет",
+        "\n\n", "Что меняем?",
+    ]
+    if data.get("info"):
+        parts += ["\n\n", data["info"]]
+    item_id = item["id"]
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="📝 Текст", callback_data=f"edit_text:{item_id}"),
+            InlineKeyboardButton(text="📌 Название", callback_data=f"edit_title:{item_id}"),
+        ],
+        [
+            InlineKeyboardButton(text="🏷 Теги", callback_data=f"edit_tags:{item_id}"),
+            InlineKeyboardButton(text="📎 Файлы", callback_data=f"edit_files:{item_id}"),
+        ],
+        [
+            InlineKeyboardButton(text="⬅️ Назад в заметки", callback_data="edit_exit"),
+            InlineKeyboardButton(text="🏠 В главное меню", callback_data="start_main"),
+        ],
+    ])
+    return Text(*parts), kb
+
+
+def _back_kb(*extra_rows: list[InlineKeyboardButton]) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        *extra_rows,
+        [InlineKeyboardButton(text="↩️ Назад к редактированию", callback_data="edit_back")],
+    ])
+
+
+def _edit_text_screen(item: dict, data: dict) -> tuple[Text, InlineKeyboardMarkup]:
+    count, length = _pieces_summary(data)
+    parts = ["📝 ", Bold("Новый текст"), "  ", Code(f"[#{item['id']}]"), "\n\n"]
+    if item.get("text"):
+        parts += ["Текущий текст — ниже отдельным сообщением: скопируй, поправь и пришли обратно. "]
+    parts += ["Можно частями. ", Bold("Старый текст заменится целиком.")]
+    if count:
+        parts += ["\n\n", "📥 ", Bold("Получено:"),
+                  f" {count} {_plural(count, 'часть', 'части', 'частей')}, {length} симв.",
+                  "\n\n", "Когда всё отправлено — жми ", Bold("«✅ Сохранить»"), "."]
+    if data.get("warn"):
+        parts += ["\n\n", data["warn"]]
+    rows = []
+    if count:
+        rows.append([InlineKeyboardButton(text="✅ Сохранить", callback_data="edit_text_save")])
+    if item.get("text") and item.get("files"):
+        # без файлов удалить текст нельзя: пустая заметка = нет заметки
+        rows.append([InlineKeyboardButton(text="🗑 Удалить текст", callback_data="edit_text_clear")])
+    return Text(*parts), _back_kb(*rows)
+
+
+def _edit_title_screen(item: dict, data: dict) -> tuple[Text, InlineKeyboardMarkup]:
+    parts = [
+        "📌 ", Bold("Новое название"), "  ", Code(f"[#{item['id']}]"), "\n\n",
+        "Сейчас: ", Code(_cut(_title(item), TITLE_MAX)), "\n",
+        Italic("Нажми на название, чтобы скопировать."), "\n\n",
+        "Пришли новое название:",
+    ]
+    if data.get("warn"):
+        parts += ["\n\n", data["warn"]]
+    return Text(*parts), _back_kb()
+
+
+def _edit_tags_screen(item: dict, data: dict) -> tuple[Text, InlineKeyboardMarkup]:
+    current = ", ".join(item.get("tags") or [])
+    parts = ["🏷 ", Bold("Новые теги"), "  ", Code(f"[#{item['id']}]"), "\n\n", "Сейчас: "]
+    parts += [Code(current)] if current else [Italic("без тегов")]
+    parts += ["\n\n", "Пришли теги через запятую — они заменят текущие:\n",
+              Italic("Например: vps, сервер, код")]
+    if data.get("warn"):
+        parts += ["\n\n", data["warn"]]
+    return Text(*parts), _back_kb(
+        [InlineKeyboardButton(text="🧹 Убрать все теги", callback_data="edit_tags_clear")]
+    )
+
+
+def _edit_files_screen(item: dict, data: dict) -> tuple[Text, InlineKeyboardMarkup]:
+    pending = len(data.get("file_msgs") or {})
+    files = item.get("files") or []
+    parts = [
+        "📎 ", Bold("Файлы заметки"), "  ", Code(f"[#{item['id']}]"), "\n\n",
+        _files_label(files) or "Файлов нет", "\n\n",
+    ]
+    if files:
+        parts += ["Каждый файл прислан ниже отдельным сообщением — нажми на нём ",
+                  Bold("«🗑 Удалить»"), " или ", Bold("«❌ Закрыть»"), ".\n"]
+    parts += ["Чтобы ", Bold("добавить"), " файлы — просто пришли их сюда (можно альбомом)."]
+    if pending:
+        parts += ["\n\n", f"⏳ Ждут ответа: {pending}"]
+    for key in ("info", "warn"):
+        if data.get(key):
+            parts += ["\n\n", data[key]]
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ Готово", callback_data="edit_files_done")]
+    ])
+    return Text(*parts), kb
+
+
+async def _edit_item(state: FSMContext, chat_id: int) -> dict | None:
+    data = await state.get_data()
+    item_id = data.get("item_id")
+    return await db.get_item_by_id(item_id, chat_id) if item_id else None
+
+
+async def _edit_lost(call: CallbackQuery, state: FSMContext) -> None:
+    """Заметки больше нет (или редактирование уже закрыто)."""
+    data = await state.get_data()
+    await state.clear()
+    await call.answer("⚠️ Заметка не найдена или редактирование уже закрыто🙄", show_alert=True)
+    await _show_list(call.message, call.message.chat.id, data.get("list_page", 0))
+
+
+async def _drop_messages(bot: Bot, chat_id: int, message_ids) -> None:
+    for mid in message_ids or []:
+        try:
+            await bot.delete_message(chat_id, int(mid))
+        except Exception as e:
+            logger.info("Архив: не удалось удалить сообщение %s: %s", mid, e)
+
+
+async def _to_edit_menu(bot: Bot, chat_id: int, state: FSMContext, info: str | None = None):
+    item = await _edit_item(state, chat_id)
+    data = await state.get_data()
+    await _drop_messages(bot, chat_id, data.get("text_msgs"))
+    if not item:
+        await state.clear()
+        text, entities, kb, _ = await _render_list(chat_id, data.get("list_page", 0))
+        await _show_screen_raw(bot, chat_id, data.get("screen_id"), text, entities, kb)
+        return
+    await state.set_state(EditNote.menu)
+    await state.update_data(pieces=[], text_msgs=[], warn=None, info=info)
+    content, kb = _edit_menu_screen(item, await state.get_data())
+    await _show_screen(bot, chat_id, state, content, kb)
+
+
+async def _show_screen_raw(bot: Bot, chat_id: int, screen_id: int | None,
+                           text: str, entities: list, kb: InlineKeyboardMarkup) -> None:
+    if screen_id:
+        try:
+            await bot.edit_message_text(chat_id=chat_id, message_id=screen_id, text=text,
+                                        entities=entities, parse_mode=None, reply_markup=kb)
+            return
+        except TelegramBadRequest as e:
+            if "message is not modified" in str(e).lower():
+                return
+    await bot.send_message(chat_id, text=text, entities=entities, parse_mode=None, reply_markup=kb)
+
+
+async def _rerender(bot: Bot, chat_id: int, state: FSMContext, screen_fn) -> None:
+    item = await _edit_item(state, chat_id)
+    if item:
+        content, kb = screen_fn(item, await state.get_data())
+        await _show_screen(bot, chat_id, state, content, kb)
+
+
+@router.callback_query(F.data.startswith("edit_item:"))
+async def cb_edit_item(call: CallbackQuery, state: FSMContext):
+    parts = call.data.split(":")
+    try:
+        item_id = int(parts[1])
+        list_page = int(parts[2]) if len(parts) > 2 else 0
+    except (IndexError, ValueError):
+        await call.answer()
+        return
+    await state.clear()
+    if not await db.get_item_by_id(item_id, call.message.chat.id):
+        await state.update_data(list_page=list_page)
+        await _edit_lost(call, state)
+        return
+    await call.answer()
+    await state.update_data(item_id=item_id, list_page=list_page,
+                            screen_id=call.message.message_id, file_msgs={})
+    await _to_edit_menu(call.bot, call.message.chat.id, state)
+
+
+@router.callback_query(F.data == "edit_exit")
+async def cb_edit_exit(call: CallbackQuery, state: FSMContext):
+    """«⬅️ Назад в заметки» — выход из редактирования в список заметок."""
+    data = await state.get_data()
+    await state.clear()
+    await call.answer()
+    await _show_list(call.message, call.message.chat.id, data.get("list_page", 0))
+
+
+@router.callback_query(StateFilter(EditNote.text, EditNote.title, EditNote.tags), F.data == "edit_back")
+async def cb_edit_back(call: CallbackQuery, state: FSMContext):
+    await call.answer()
+    await state.update_data(screen_id=call.message.message_id)
+    await _to_edit_menu(call.bot, call.message.chat.id, state)
+
+
+@router.message(EditNote.menu, _not_command)
+async def edit_menu_stray(message: Message):
+    """В меню ничего не ждём — случайные сообщения просто убираем."""
+    await _drop(message)
+
+
+# ── Текст ────────────────────────────────────────────────
+
+@router.callback_query(EditNote.menu, F.data.startswith("edit_text:"))
+async def cb_edit_text(call: CallbackQuery, state: FSMContext):
+    chat_id = call.message.chat.id
+    item = await _edit_item(state, chat_id)
+    if not item:
+        await _edit_lost(call, state)
+        return
+    await call.answer()
+    await state.set_state(EditNote.text)
+    await state.update_data(screen_id=call.message.message_id, pieces=[], warn=None, info=None)
+    content, kb = _edit_text_screen(item, await state.get_data())
+    await _show_screen(call.bot, chat_id, state, content, kb)
+
+    # Текущий текст — отдельными сообщениями (с оформлением), чтобы его
+    # можно было скопировать и прислать исправленным
+    text_msgs = []
+    if item.get("text"):
+        budget = af.MESSAGE_LIMIT - af.SAFETY_MARGIN
+        for chunk_text, chunk_entities in af.split_text(
+                item["text"], af.entities_from_json(item.get("entities")), budget):
+            msg = await call.bot.send_message(chat_id, text=chunk_text, entities=chunk_entities,
+                                              parse_mode=None)
+            text_msgs.append(msg.message_id)
+    await state.update_data(text_msgs=text_msgs)
+
+
+@router.message(EditNote.text, _not_command)
+async def edit_text_piece(message: Message, state: FSMContext):
+    chat_id = message.chat.id
+    async with _lock(chat_id):
+        data = await state.get_data()
+        pieces = list(data.get("pieces") or [])
+        warn = None
+        if message.text is not None:
+            text, entities = message.text, message.entities
+        else:
+            text, entities = message.caption, message.caption_entities
+        if _extract_media(message):
+            warn = "ℹ️ Файлы добавляются в разделе «📎 Файлы» — здесь взяла только подпись." if text \
+                else "⚠️ Файлы добавляются в разделе «📎 Файлы»."
+        if text:
+            pieces.append({"message_id": message.message_id, "text": text,
+                           "entities": af.entities_to_dicts(entities)})
+        elif not warn:
+            warn = "⚠️ Здесь нужен текст."
+        await state.update_data(pieces=pieces, warn=warn)
+        await _drop(message)
+        await _rerender(message.bot, chat_id, state, _edit_text_screen)
+
+
+@router.callback_query(EditNote.text, F.data == "edit_text_save")
+async def cb_edit_text_save(call: CallbackQuery, state: FSMContext):
+    chat_id = call.message.chat.id
+    async with _lock(chat_id):
+        data = await state.get_data()
+        pieces = sorted(data.get("pieces") or [], key=lambda p: p["message_id"])
+        if not pieces:
+            await call.answer("Сначала пришли новый текст", show_alert=True)
+            return
+        text, entities = af.join_pieces(
+            [(p["text"], af.entities_from_dicts(p["entities"])) for p in pieces])
+        ok = await db.update_item(data["item_id"], chat_id, text=text,
+                                  entities=af.entities_to_json(entities))
+    if not ok:
+        await _edit_lost(call, state)
+        return
+    await call.answer()
+    await state.update_data(screen_id=call.message.message_id)
+    await _to_edit_menu(call.bot, chat_id, state, info="✅ Текст сохранён")
+
+
+@router.callback_query(EditNote.text, F.data == "edit_text_clear")
+async def cb_edit_text_clear(call: CallbackQuery, state: FSMContext):
+    chat_id = call.message.chat.id
+    item = await _edit_item(state, chat_id)
+    if not item:
+        await _edit_lost(call, state)
+        return
+    if not item.get("files"):
+        await call.answer("Без файлов текст удалить нельзя — заметка станет пустой", show_alert=True)
+        return
+    await db.update_item(item["id"], chat_id, text=None, entities=None)
+    await call.answer()
+    await state.update_data(screen_id=call.message.message_id)
+    await _to_edit_menu(call.bot, chat_id, state, info="🗑 Текст удалён")
+
+
+# ── Название ─────────────────────────────────────────────
+
+@router.callback_query(EditNote.menu, F.data.startswith("edit_title:"))
+async def cb_edit_title(call: CallbackQuery, state: FSMContext):
+    item = await _edit_item(state, call.message.chat.id)
+    if not item:
+        await _edit_lost(call, state)
+        return
+    await call.answer()
+    await state.set_state(EditNote.title)
+    await state.update_data(screen_id=call.message.message_id, warn=None, info=None)
+    content, kb = _edit_title_screen(item, await state.get_data())
+    await _show_screen(call.bot, call.message.chat.id, state, content, kb)
+
+
+@router.message(EditNote.title, _not_command)
+async def edit_title_input(message: Message, state: FSMContext):
+    chat_id = message.chat.id
+    await _drop(message)
+    title = (message.text or "").strip()
+    if not title:
+        await state.update_data(warn="⚠️ Название — только текстом.")
+        await _rerender(message.bot, chat_id, state, _edit_title_screen)
+        return
+    data = await state.get_data()
+    await db.update_item(data["item_id"], chat_id, title=title[:TITLE_MAX])
+    await _to_edit_menu(message.bot, chat_id, state, info="✅ Название сохранено")
+
+
+# ── Теги ─────────────────────────────────────────────────
+
+@router.callback_query(EditNote.menu, F.data.startswith("edit_tags:"))
+async def cb_edit_tags(call: CallbackQuery, state: FSMContext):
+    item = await _edit_item(state, call.message.chat.id)
+    if not item:
+        await _edit_lost(call, state)
+        return
+    await call.answer()
+    await state.set_state(EditNote.tags)
+    await state.update_data(screen_id=call.message.message_id, warn=None, info=None)
+    content, kb = _edit_tags_screen(item, await state.get_data())
+    await _show_screen(call.bot, call.message.chat.id, state, content, kb)
+
+
+@router.message(EditNote.tags, _not_command)
+async def edit_tags_input(message: Message, state: FSMContext):
+    chat_id = message.chat.id
+    await _drop(message)
+    raw = (message.text or "").strip()
+    if not raw:
+        await state.update_data(warn="⚠️ Теги — только текстом.")
+        await _rerender(message.bot, chat_id, state, _edit_tags_screen)
+        return
+    data = await state.get_data()
+    tags = [] if raw == "-" else _parse_tags(raw)
+    await db.update_item(data["item_id"], chat_id, tags=tags)
+    await _to_edit_menu(message.bot, chat_id, state, info="✅ Теги сохранены")
+
+
+@router.callback_query(EditNote.tags, F.data == "edit_tags_clear")
+async def cb_edit_tags_clear(call: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    await db.update_item(data["item_id"], call.message.chat.id, tags=[])
+    await call.answer()
+    await state.update_data(screen_id=call.message.message_id)
+    await _to_edit_menu(call.bot, call.message.chat.id, state, info="🧹 Теги убраны")
+
+
+# ── Файлы ────────────────────────────────────────────────
+
+def _file_kb(file_row_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="🗑 Удалить", callback_data=f"afile_del:{file_row_id}"),
+        InlineKeyboardButton(text="❌ Закрыть", callback_data=f"afile_close:{file_row_id}"),
+    ]])
+
+
+@router.callback_query(EditNote.menu, F.data.startswith("edit_files:"))
+async def cb_edit_files(call: CallbackQuery, state: FSMContext):
+    chat_id = call.message.chat.id
+    item = await _edit_item(state, chat_id)
+    if not item:
+        await _edit_lost(call, state)
+        return
+    await call.answer()
+    await state.set_state(EditNote.files)
+    await state.update_data(screen_id=call.message.message_id, warn=None, info=None, file_msgs={})
+
+    files = item.get("files") or []
+    file_msgs = {}
+    for i, f in enumerate(files, 1):
+        mid = await _send_file(call.bot, chat_id, item, f, i, len(files), _file_kb(f["id"]))
+        if mid:
+            file_msgs[str(mid)] = f["id"]
+    warn = None
+    if len(file_msgs) < len(files):
+        warn = f"⚠️ Не удалось прислать файлов: {len(files) - len(file_msgs)}"
+    await state.update_data(file_msgs=file_msgs, warn=warn)
+    await _rerender(call.bot, chat_id, state, _edit_files_screen)
+
+
+@router.message(EditNote.files, _not_command)
+async def edit_files_add(message: Message, state: FSMContext):
+    chat_id = message.chat.id
+    async with _lock(chat_id):
+        data = await state.get_data()
+        found = _extract_media(message)
+        await _drop(message)
+        if not found:
+            await state.update_data(warn="⚠️ Здесь принимаю только файлы. Текст — в разделе «📝 Текст».",
+                                    info=None)
+        else:
+            await db.add_files(data["item_id"], chat_id, [found])
+            added = (data.get("added") or 0) + 1
+            await state.update_data(added=added, info=f"➕ Добавлено файлов: {added}", warn=None)
+        await _rerender(message.bot, chat_id, state, _edit_files_screen)
+
+
+@router.callback_query(EditNote.files, F.data == "edit_files_done")
+async def cb_edit_files_done(call: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    pending = len(data.get("file_msgs") or {})
+    if pending:
+        await call.answer(
+            f"Сначала нажми «🗑 Удалить» или «❌ Закрыть» на каждом присланном файле (осталось {pending})",
+            show_alert=True,
+        )
+        return
+    await call.answer()
+    await state.update_data(screen_id=call.message.message_id, added=0)
+    await _to_edit_menu(call.bot, call.message.chat.id, state)
+
+
+async def _file_resolved(call: CallbackQuery, state: FSMContext, info: str | None) -> None:
+    """Файл обработан (удалён/закрыт): убрать из ожидающих и обновить экран «Файлы»."""
+    if await state.get_state() != EditNote.files.state:
+        return
+    data = await state.get_data()
+    file_msgs = dict(data.get("file_msgs") or {})
+    file_msgs.pop(str(call.message.message_id), None)
+    await state.update_data(file_msgs=file_msgs, info=info, warn=None)
+    await _rerender(call.bot, call.message.chat.id, state, _edit_files_screen)
+
+
+@router.callback_query(F.data.startswith("afile_close:"))
+async def cb_afile_close(call: CallbackQuery, state: FSMContext):
+    await call.answer()
+    await _drop(call.message)
+    await _file_resolved(call, state, None)
+
+
+@router.callback_query(F.data.startswith("afile_del:"))
+async def cb_afile_del(call: CallbackQuery, state: FSMContext):
+    chat_id = call.message.chat.id
+    try:
+        file_row_id = int(call.data.split(":")[1])
+    except (IndexError, ValueError):
+        await call.answer()
+        return
+    result = await db.delete_file(file_row_id, chat_id)
+    await _drop(call.message)
+    if result is None:
+        await call.answer("⚠️ Файл уже удалён", show_alert=True)
+        await _file_resolved(call, state, None)
+        return
+
+    if not result["item_deleted"]:
+        await call.answer("🗑 Файл удалён из заметки", show_alert=True)
+        await _file_resolved(call, state, "🗑 Файл удалён")
+        return
+
+    # Пустая заметка = нет заметки
+    await call.answer("🗑 Файл удалён. В заметке ничего не осталось — заметка удалена.",
+                      show_alert=True)
+    data = await state.get_data()
+    if data.get("item_id") == result["item_id"]:
+        await _drop_messages(call.bot, chat_id,
+                             [m for m in (data.get("file_msgs") or {}) if m != str(call.message.message_id)])
+        await state.clear()
+        text, entities, kb, _ = await _render_list(chat_id, data.get("list_page", 0))
+        await _show_screen_raw(call.bot, chat_id, data.get("screen_id"), text, entities, kb)
 
 
 # ──────────────────────────────────────────────────────────
@@ -813,17 +1383,13 @@ async def cmd_find(message: Message):
         return
 
     lines = ["🔍 ", Bold(f"Найдено: {len(items)}"), "\n"]
-    rows = []
     for item in items[:10]:
         emoji = TYPE_EMOJI.get(item["type"], "📌")
         lines += ["\n", f"{emoji} ", Bold(_cut(_title(item), LIST_TITLE_MAX))]
         tags_str = _tags_str(item.get("tags"))
         if tags_str:
             lines += ["  ", tags_str]
-        rows.append([InlineKeyboardButton(
-            text=f"{emoji} {_cut(_title(item), BUTTON_TITLE_MAX)}",
-            callback_data=f"view_item:{item['id']}:0",
-        )])
+    rows = _grid([_item_button(item, 0) for item in items[:10]])
     if len(items) > 10:
         lines += ["\n\n", Italic(f"Показаны первые 10 из {len(items)}.")]
     rows.append(_nav_row())

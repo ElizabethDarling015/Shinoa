@@ -143,6 +143,10 @@ def get_idea_archive_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="📂 Все заметки", callback_data="idea_all"),
             ],
             [
+                InlineKeyboardButton(text="🔍 Поиск", callback_data="idea_search"),
+                InlineKeyboardButton(text="➖", callback_data="idea_noop"),
+            ],
+            [
                 InlineKeyboardButton(text="🏠 На главную", callback_data="start_main"),
             ],
         ]

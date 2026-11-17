@@ -10,7 +10,7 @@ ARCHIVE_TYPES = [
     "video", "audio", "video_note", "animation",
 ]
 
-_COLUMNS = "id, type, title, text, entities, file_id, tags, created_at"
+_COLUMNS = "id, type, title, text, entities, tags, created_at"
 
 
 def _row_to_item(row) -> dict:
@@ -31,22 +31,33 @@ async def save_item(
     file_id: str = None,
     tags: list = None,
     entities: str = None,
+    files: list[dict] = None,
 ) -> int:
     """
     Сохраняет новый элемент в архив.
     entities — JSON-строка оформления текста (services.archive_format.entities_to_json).
+    files — [{'type': 'photo', 'file_id': '...'}, ...] (по порядку).
+    file_id — устаревший одиночный файл, добавляется в files.
     """
+    files = list(files or [])
+    if file_id:
+        files.insert(0, {"type": item_type, "file_id": file_id})
     tags_json = json.dumps(tags or [], ensure_ascii=False)
     async with get_db() as db:
         cursor = await db.execute(
             """
-            INSERT INTO archive_items (chat_id, type, title, text, entities, file_id, tags)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO archive_items (chat_id, type, title, text, entities, tags)
+            VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (chat_id, item_type, title, text, entities, file_id, tags_json),
+            (chat_id, item_type, title, text, entities, tags_json),
+        )
+        item_id = cursor.lastrowid
+        await db.executemany(
+            "INSERT INTO archive_files (item_id, type, file_id) VALUES (?, ?, ?)",
+            [(item_id, f["type"], f["file_id"]) for f in files],
         )
         await db.commit()
-        return cursor.lastrowid
+        return item_id
 
 
 async def count_items(chat_id: int) -> int:
@@ -80,7 +91,7 @@ async def get_recent_items(chat_id: int, limit: int = 10) -> list[dict]:
 
 
 async def get_item_by_id(item_id: int, chat_id: int) -> dict | None:
-    """Одна конкретная заметка по ID"""
+    """Одна конкретная заметка по ID, вместе со списком файлов (item['files'])"""
     sql = f"""
         SELECT {_COLUMNS}
         FROM archive_items
@@ -89,7 +100,114 @@ async def get_item_by_id(item_id: int, chat_id: int) -> dict | None:
     async with get_db() as db:
         async with db.execute(sql, (item_id, chat_id)) as cur:
             row = await cur.fetchone()
-    return _row_to_item(row) if row else None
+        if not row:
+            return None
+        item = _row_to_item(row)
+        async with db.execute(
+            "SELECT id, type, file_id FROM archive_files WHERE item_id = ? ORDER BY id",
+            (item_id,),
+        ) as cur:
+            item["files"] = [dict(r) for r in await cur.fetchall()]
+    return item
+
+
+# ──────────────────────────────────────────────────────────
+# Редактирование
+# ──────────────────────────────────────────────────────────
+
+_EDITABLE = {"title", "text", "entities", "tags"}
+
+
+async def update_item(item_id: int, chat_id: int, **fields) -> bool:
+    """Меняет title / text / entities / tags заметки (ID не меняется)."""
+    fields = {k: v for k, v in fields.items() if k in _EDITABLE}
+    if not fields:
+        return False
+    if "tags" in fields:
+        fields["tags"] = json.dumps(fields["tags"] or [], ensure_ascii=False)
+    sets = ", ".join(f"{k} = ?" for k in fields)
+    async with get_db() as db:
+        cur = await db.execute(
+            f"UPDATE archive_items SET {sets} WHERE id = ? AND chat_id = ? AND is_deleted = 0",
+            (*fields.values(), item_id, chat_id),
+        )
+        await db.commit()
+        return cur.rowcount > 0
+
+
+async def add_files(item_id: int, chat_id: int, files: list[dict]) -> int:
+    """Добавляет файлы в заметку, возвращает сколько добавлено."""
+    async with get_db() as db:
+        async with db.execute(
+            "SELECT 1 FROM archive_items WHERE id = ? AND chat_id = ? AND is_deleted = 0",
+            (item_id, chat_id),
+        ) as cur:
+            if not await cur.fetchone():
+                return 0
+        await db.executemany(
+            "INSERT INTO archive_files (item_id, type, file_id) VALUES (?, ?, ?)",
+            [(item_id, f["type"], f["file_id"]) for f in files],
+        )
+        await _refresh_type(db, item_id)
+        await db.commit()
+    return len(files)
+
+
+async def get_file(file_row_id: int, chat_id: int) -> dict | None:
+    async with get_db() as db:
+        async with db.execute(
+            """
+            SELECT f.id, f.item_id, f.type, f.file_id
+            FROM archive_files f JOIN archive_items i ON i.id = f.item_id
+            WHERE f.id = ? AND i.chat_id = ? AND i.is_deleted = 0
+            """,
+            (file_row_id, chat_id),
+        ) as cur:
+            row = await cur.fetchone()
+    return dict(row) if row else None
+
+
+async def delete_file(file_row_id: int, chat_id: int) -> dict | None:
+    """
+    Удаляет файл из заметки. Если в заметке после этого не осталось ни файлов,
+    ни текста — удаляется и сама заметка (пустая заметка = нет заметки).
+    → {'item_id': ..., 'item_deleted': bool} или None, если файла нет.
+    """
+    f = await get_file(file_row_id, chat_id)
+    if not f:
+        return None
+    item_id = f["item_id"]
+    async with get_db() as db:
+        await db.execute("DELETE FROM archive_files WHERE id = ?", (file_row_id,))
+        await _refresh_type(db, item_id)
+        item_deleted = await _delete_if_empty(db, item_id)
+        await db.commit()
+    return {"item_id": item_id, "item_deleted": item_deleted}
+
+
+async def _refresh_type(db, item_id: int) -> None:
+    """Тип заметки = тип первого файла, без файлов — 'idea'."""
+    async with db.execute(
+        "SELECT type FROM archive_files WHERE item_id = ? ORDER BY id LIMIT 1", (item_id,)
+    ) as cur:
+        row = await cur.fetchone()
+    await db.execute(
+        "UPDATE archive_items SET type = ? WHERE id = ?",
+        (row[0] if row else "idea", item_id),
+    )
+
+
+async def _delete_if_empty(db, item_id: int) -> bool:
+    cur = await db.execute(
+        """
+        UPDATE archive_items SET is_deleted = 1
+        WHERE id = ? AND is_deleted = 0
+          AND (text IS NULL OR TRIM(text) = '')
+          AND NOT EXISTS (SELECT 1 FROM archive_files WHERE item_id = ?)
+        """,
+        (item_id, item_id),
+    )
+    return cur.rowcount > 0
 
 
 def _like_escape(value: str) -> str:
