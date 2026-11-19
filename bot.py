@@ -574,6 +574,14 @@ async def main():
     except Exception as e:
         logger.warning("Не удалось запустить автотест API: %s", e)
 
+    # Скан правовых документов (главное меню парсера → 📜 Скан документов) — так же,
+    # фоновый цикл раз в минуту, см. services/docs_scan.py.
+    try:
+        from services import docs_scan
+        docs_scan.start_loop(bot)
+    except Exception as e:
+        logger.warning("Не удалось запустить скан документов: %s", e)
+
     logger.info("Бот запущен ✅")
 
     try:

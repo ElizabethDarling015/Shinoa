@@ -39,6 +39,7 @@ from services import proxy_pairs
 from services import service_updater
 from services.proxy_tools import check_proxy
 from services import auto_api_test
+from services import docs_scan
 
 logger = logging.getLogger(__name__)
 router = Router()
@@ -68,7 +69,16 @@ def _footer_description(cfg: dict) -> str:
         settings_line = "⚙️ <b>Настройки</b> — Настройки для новых потоков."
     else:
         settings_line = "⚙️ <b>Настройки</b> — параметры этого сервиса (пока нет ни одной)"
-    return f"{settings_line}\n🧪 <b>Тест</b> — Быстрый сбор за 2 минуты."
+    lines = ["🧪 <b>Тест</b> — Быстрый сбор за 2 минуты.", settings_line]
+    if _has_docs_scan(cfg):
+        lines.append("📜 <b>Скан документов</b> — что изменилось в правилах и соглашениях площадки.")
+    return "\n".join(lines)
+
+
+def _has_docs_scan(cfg: dict) -> bool:
+    """Скан документов — только у Playerok Parser (команда docs-check есть только у него)."""
+    own = get_service(docs_scan.SERVICE_ID)
+    return bool(own) and cfg.get("title") == own.get("title")
 
 
 # ──────────────────────────────────────────────────────────
@@ -94,6 +104,12 @@ def _set_view(chat_id: int, message_id: int, kind: str, service_id: str,
 
 def _clear_view(chat_id: int, message_id: int) -> None:
     _view_state.pop((chat_id, message_id), None)
+
+
+def _forget_docs_view(chat_id: int, message_id: int) -> None:
+    """Снять пометку «тут открыт экран скана документов» (другие пометки не трогаем)."""
+    if (_view_state.get((chat_id, message_id)) or ("",))[0] == "docs":
+        _view_state.pop((chat_id, message_id), None)
 
 
 def _forget_autotest_view(chat_id: int, message_id: int) -> None:
@@ -479,9 +495,14 @@ def _card_keyboard(service_id: str, minimal: bool = False) -> InlineKeyboardMark
         ])
 
     rows.append([
-        InlineKeyboardButton(text="⚙️ Настройки", callback_data=f"svc_settings:{service_id}"),
         InlineKeyboardButton(text="🧪 Тест", callback_data=f"svc_test:{service_id}"),
+        InlineKeyboardButton(text="⚙️ Настройки", callback_data=f"svc_settings:{service_id}"),
     ])
+    if _has_docs_scan(get_service(service_id) or {}):
+        rows.append([
+            InlineKeyboardButton(text="📜 Скан документов", callback_data=f"svc_docs:{service_id}"),
+            InlineKeyboardButton(text="➖", callback_data="svc_noop"),
+        ])
 
     if minimal:
         rows.append([InlineKeyboardButton(text="❌ Закрыть", callback_data="svc_close")])
@@ -1491,6 +1512,139 @@ async def cb_svc_autotest_run(call: CallbackQuery):
     # Экран обновят колбэки автотеста (_refresh_autotest_views) — в начале «⏳ идёт сейчас»,
     # в конце новая «Последняя проверка», и только если экран автотеста ещё открыт.
     task = asyncio.create_task(auto_api_test.run_and_report(
+        call.message.bot, call.message.chat.id, manual=True, service_id=service_id))
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+
+
+# ──────────────────────────────────────────────────────────
+# Скан документов (главное меню парсера → 📜 Скан документов): раз в день
+# парсер сравнивает правовые документы площадки с прошлым сканом
+# (services/docs_scan.py, в парсере — main.py docs-check).
+# ──────────────────────────────────────────────────────────
+
+DOCS_HEADER = "📜 <b>Скан документов</b>"
+
+
+def _docs_text(service_id: str, note: str = None) -> str:
+    c = docs_scan.get_config(service_id)
+    pair = auto_api_test._pick_pair(service_id)
+    lines = [
+        DOCS_HEADER, "",
+        f"<b>Состояние:</b> {'✅ включён' if c['enabled'] else '⚪ выключен'}",
+        f"<b>Время:</b> {c['time']} (Екатеринбург)",
+        f"<b>Прокси/куки:</b> {('пара #' + str(pair['id'])) if pair else 'без прокси (пар нет)'}",
+        f"<b>Последний скан:</b> "
+        f"{'⏳ идёт сейчас' if docs_scan.is_running() else html.escape(docs_scan.verdict(c['last']))}",
+        "",
+        "Раз в день скачивает правовые документы площадки и сравнивает с прошлым сканом построчно: "
+        "Условия продажи (тарифы премиума, платежи 10/20%, способы передачи, запрещённые товары), "
+        "Договор об использовании сервисов, Пользовательское соглашение с приложением о мерах за "
+        "нарушения, Политику конфиденциальности.",
+        "",
+        "Результат приходит всегда: текст «где — было → стало» и файл с документами целиком, "
+        "правки подсвечены. ✅ без изменений · ✏️ изменения · 📌 первый скан · 🟥 текст документа "
+        "не найден (сайт переделан) · ‼️ не скачался (сеть).",
+    ]
+    if note:
+        lines += ["", note]
+    return "\n".join(lines)
+
+
+def _docs_keyboard(service_id: str) -> InlineKeyboardMarkup:
+    c = docs_scan.get_config(service_id)
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="✅ Включён" if c["enabled"] else "⚪ Выключен",
+                                 callback_data=f"svc_docs_toggle:{service_id}"),
+            InlineKeyboardButton(text="🕐 Время", callback_data=f"svc_docs_time:{service_id}"),
+        ],
+        [InlineKeyboardButton(text="▶️ Сканировать сейчас", callback_data=f"svc_docs_run:{service_id}")],
+        [
+            InlineKeyboardButton(text="⬅️ Назад", callback_data=f"svc_open:{service_id}"),
+            InlineKeyboardButton(text="🏠 В главное меню", callback_data="start_main"),
+        ],
+    ])
+
+
+def _docs_time_keyboard(service_id: str) -> InlineKeyboardMarkup:
+    current = docs_scan.get_config(service_id)["time"]
+    buttons = [InlineKeyboardButton(text=("✅ " if t == current else "") + t,
+                                    callback_data=f"svc_docs_settime:{service_id}:{t.replace(':', '')}")
+               for t in docs_scan.TIME_CHOICES]
+    rows = [buttons[i:i + 4] for i in range(0, len(buttons), 4)]
+    rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data=f"svc_docs:{service_id}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def _show_docs(call: CallbackQuery, service_id: str, note: str = None):
+    as_caption = bool(call.message.document)
+    _set_view(call.message.chat.id, call.message.message_id, "docs", service_id, as_caption=as_caption)
+    await _edit_card(call.message.bot, call.message.chat.id, call.message.message_id,
+                     _docs_text(service_id, note), _docs_keyboard(service_id), as_caption)
+
+
+async def _refresh_docs_views(bot) -> None:
+    """Начало/конец скана: перерисовать экран скана там, где он сейчас открыт."""
+    for (chat_id, message_id), (kind, sid, _rid, as_caption) in list(_view_state.items()):
+        if kind != "docs":
+            continue
+        try:
+            await _edit_card(bot, chat_id, message_id, _docs_text(sid), _docs_keyboard(sid), as_caption)
+        except TelegramBadRequest:
+            pass
+
+
+docs_scan.add_listener(_refresh_docs_views)
+
+
+@router.callback_query(F.data.startswith("svc_docs:"))
+async def cb_svc_docs(call: CallbackQuery, state: FSMContext):
+    await state.clear()
+    service_id = call.data.split(":", 1)[1]
+    await call.answer()
+    await _show_docs(call, service_id)
+
+
+@router.callback_query(F.data.startswith("svc_docs_toggle:"))
+async def cb_svc_docs_toggle(call: CallbackQuery):
+    service_id = call.data.split(":", 1)[1]
+    enabled = not docs_scan.get_config(service_id)["enabled"]
+    docs_scan.set_enabled(enabled, call.message.chat.id, service_id)
+    await call.answer("Скан включён" if enabled else "Скан выключен")
+    await _show_docs(call, service_id)
+
+
+@router.callback_query(F.data.startswith("svc_docs_time:"))
+async def cb_svc_docs_time(call: CallbackQuery):
+    service_id = call.data.split(":", 1)[1]
+    await call.answer()
+    as_caption = bool(call.message.document)
+    await _edit_card(call.message.bot, call.message.chat.id, call.message.message_id,
+                     f"{DOCS_HEADER}\n\nВо сколько сканировать (время Екатеринбурга)?",
+                     _docs_time_keyboard(service_id), as_caption)
+
+
+@router.callback_query(F.data.startswith("svc_docs_settime:"))
+async def cb_svc_docs_settime(call: CallbackQuery):
+    _, service_id, hhmm = call.data.split(":", 2)
+    t = f"{hhmm[:2]}:{hhmm[2:]}"
+    if t not in docs_scan.TIME_CHOICES:
+        await call.answer("Неизвестное время", show_alert=True)
+        return
+    docs_scan.set_time(t, service_id)
+    await call.answer(f"Время: {t}")
+    await _show_docs(call, service_id)
+
+
+@router.callback_query(F.data.startswith("svc_docs_run:"))
+async def cb_svc_docs_run(call: CallbackQuery):
+    service_id = call.data.split(":", 1)[1]
+    if docs_scan.is_running():
+        await call.answer("Скан уже идёт", show_alert=True)
+        return
+    await call.answer("Сканирую — результат придёт отдельным сообщением")
+    task = asyncio.create_task(docs_scan.run_and_report(
         call.message.bot, call.message.chat.id, manual=True, service_id=service_id))
     _background_tasks.add(task)
     task.add_done_callback(_background_tasks.discard)

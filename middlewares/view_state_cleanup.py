@@ -58,6 +58,11 @@ class ViewStateCleanupMiddleware(BaseMiddleware):
             from handlers.services_control import _forget_autotest_view
             _forget_autotest_view(cq.message.chat.id, cq.message.message_id)
 
+        # То же для экрана «📜 Скан документов» (_refresh_docs_views)
+        if cq and cq.message and not (cq.data or "").startswith("svc_docs"):
+            from handlers.services_control import _forget_docs_view
+            _forget_docs_view(cq.message.chat.id, cq.message.message_id)
+
         # То же для 2FA: сообщение с кодом ушло под другой экран —
         # отложенное «скрыть код» не должно его перезаписать
         if cq and cq.message and not (cq.data or "").startswith("tfa:"):
