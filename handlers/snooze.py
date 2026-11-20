@@ -178,9 +178,12 @@ async def cb_habit_done(call: CallbackQuery):
     streak = await db.get_streak(habit_id)
 
     streak_text = f" 🔥 Серия: {streak} дн." if streak > 1 else ""
+    close_kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="❌ Закрыть", callback_data="close_message")
+    ]])
     await call.message.edit_text(
-        call.message.text + f"\n\n✅ <b>Отмечено!</b>{streak_text}",
+        call.message.html_text + f"\n\n✅ <b>Отмечено!</b>{streak_text}",
         parse_mode="HTML",
-        reply_markup=None,
+        reply_markup=close_kb,
     )
     await call.answer(f"Отлично!{streak_text}")
