@@ -1,17 +1,20 @@
 """
 /habits — управление привычками.
-/habit_new — создать привычку (через FSM).
+/habit_new — создать привычку (мастер в одном сообщении, inline-кнопки).
 """
 
 import logging
+from html import escape
+
 from aiogram import Router, F
-from aiogram.filters import Command
+from aiogram.dispatcher.event.bases import SkipHandler
+from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
 
 import database as db
-from handlers.common import parse_time, remove_keyboard
+from handlers.common import parse_time, delete_or_stub, claim_final_step
 
 logger = logging.getLogger(__name__)
 router = Router()
@@ -31,25 +34,100 @@ class NewHabit(StatesGroup):
     time     = State()
 
 
-def habit_category_keyboard() -> ReplyKeyboardMarkup:
-    cats = db.HABIT_CATEGORIES
-    rows = [
-        [KeyboardButton(text=c) for c in cats[:3]],
-        [KeyboardButton(text=c) for c in cats[3:]],
-        [KeyboardButton(text="❌ Отмена")],
-    ]
-    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True, one_time_keyboard=True)
+# Все шаги мастера идут в одном сообщении-карточке: бот редактирует его,
+# а ответы пользователя удаляет. ID карточки хранится в state (card_id).
+
+CANCEL_ROW = [InlineKeyboardButton(text="❌ Отмена", callback_data="habit_cancel")]
+
+TARGETS = [
+    ("7 дней (каждый день)", 7),
+    ("5 дней (рабочие)", 5),
+    ("3 дня", 3),
+    ("1 день", 1),
+]
 
 
-def target_keyboard() -> ReplyKeyboardMarkup:
-    return ReplyKeyboardMarkup(
-        keyboard=[
-            [KeyboardButton(text="7 дней (каждый день)"), KeyboardButton(text="5 дней (рабочие)")],
-            [KeyboardButton(text="3 дня"), KeyboardButton(text="1 день")],
-            [KeyboardButton(text="❌ Отмена")],
-        ],
-        resize_keyboard=True, one_time_keyboard=True,
-    )
+def habit_category_keyboard() -> InlineKeyboardMarkup:
+    btns = [InlineKeyboardButton(text=c, callback_data=f"habit_cat:{i}")
+            for i, c in enumerate(db.HABIT_CATEGORIES)]
+    rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
+    rows.append(CANCEL_ROW)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def target_keyboard() -> InlineKeyboardMarkup:
+    btns = [InlineKeyboardButton(text=t, callback_data=f"habit_target:{n}") for t, n in TARGETS]
+    return InlineKeyboardMarkup(inline_keyboard=[btns[0:2], btns[2:4], CANCEL_ROW])
+
+
+def cancel_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[CANCEL_ROW])
+
+
+def _card_text(data: dict, prompt: str, error: str | None = None) -> str:
+    """Шапка карточки: уже выбранные значения + вопрос текущего шага."""
+    lines = ["💪 <b>Новая привычка</b>", ""]
+    if data.get("name"):
+        lines.append(f"📌 {escape(data['name'])}")
+    if data.get("category"):
+        lines.append(f"🏷 {data['category']}")
+    if data.get("target"):
+        lines.append(f"🎯 {data['target']} раз в неделю")
+    if len(lines) > 2:
+        lines.append("")
+    lines.append(prompt)
+    if error:
+        lines += ["", f"⚠️ {error}"]
+    return "\n".join(lines)
+
+
+PROMPT_NAME = "Как называется привычка?\n<i>Например: Вода 💧, Спорт 🏃, Чтение 📚</i>"
+PROMPT_CATEGORY = "Выберите <b>категорию</b>:"
+PROMPT_TARGET = "Сколько раз в неделю хотите выполнять?\n<i>Можно выбрать кнопкой или прислать число от 1 до 7.</i>"
+PROMPT_TIME = "В какое время напоминать? Формат ЧЧ:ММ\nПример: <code>21:00</code>"
+
+
+async def _edit_card(bot, chat_id: int, card_id: int | None, text: str, kb) -> int:
+    """Редактирует карточку; если не вышло (удалена и т.п.) — шлёт новую."""
+    if card_id:
+        try:
+            await bot.edit_message_text(text, chat_id=chat_id, message_id=card_id,
+                                        parse_mode="HTML", reply_markup=kb)
+            return card_id
+        except Exception as e:
+            if "message is not modified" in str(e).lower():
+                return card_id
+            logger.info("Карточка привычки %s недоступна, шлю новую: %s", card_id, e)
+    msg = await bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=kb)
+    return msg.message_id
+
+
+async def _delete_user_msg(message: Message):
+    try:
+        await message.delete()
+    except Exception:
+        pass
+
+
+@router.message(StateFilter(NewHabit), F.text.startswith("/"))
+async def habit_wizard_command(message: Message, state: FSMContext):
+    """Команда во время мастера: мастер закрывается, команда идёт дальше."""
+    data = await state.get_data()
+    await state.clear()
+    if data.get("card_id"):
+        try:
+            await message.bot.delete_message(message.chat.id, data["card_id"])
+        except Exception:
+            pass
+    raise SkipHandler()
+
+
+@router.callback_query(F.data == "habit_cancel")
+async def cb_habit_cancel(call: CallbackQuery, state: FSMContext):
+    if await state.get_state() in NewHabit.__all_states_names__:
+        await state.clear()
+    await call.answer("Отменено.")
+    await delete_or_stub(call.message)
 
 
 @router.message(Command("habits"))
@@ -84,79 +162,125 @@ async def cmd_habits(message: Message):
 
 @router.message(Command("habit_new"))
 async def cmd_habit_new(message: Message, state: FSMContext):
+    old = (await state.get_data()).get("card_id") if await state.get_state() in NewHabit.__all_states_names__ else None
+    await state.clear()
+    if old:
+        try:
+            await message.bot.delete_message(message.chat.id, old)
+        except Exception:
+            pass
+    await _delete_user_msg(message)
+    msg = await message.answer(_card_text({}, PROMPT_NAME), parse_mode="HTML",
+                               reply_markup=cancel_keyboard())
     await state.set_state(NewHabit.name)
-    await message.answer(
-        "💪 <b>Новая привычка</b>\n\nКак называется привычка?\n"
-        "<i>Например: Вода 💧, Спорт 🏃, Чтение 📚</i>",
-        parse_mode="HTML",
-        reply_markup=remove_keyboard(),
-    )
+    await state.update_data(card_id=msg.message_id)
 
 
 @router.message(NewHabit.name)
 async def habit_name(message: Message, state: FSMContext):
-    if message.text.strip() == "❌ Отмена":
-        await _cancel(message, state)
+    data = await state.get_data()
+    name = (message.text or "").strip()
+    await _delete_user_msg(message)
+    if not name:
+        card = await _edit_card(message.bot, message.chat.id, data.get("card_id"),
+                                _card_text(data, PROMPT_NAME, "Пришлите название текстом."),
+                                cancel_keyboard())
+        await state.update_data(card_id=card)
         return
-    await state.update_data(name=message.text.strip())
+    if len(name) > 100:
+        card = await _edit_card(message.bot, message.chat.id, data.get("card_id"),
+                                _card_text(data, PROMPT_NAME, "Слишком длинное название (до 100 символов)."),
+                                cancel_keyboard())
+        await state.update_data(card_id=card)
+        return
+    data["name"] = name
+    card = await _edit_card(message.bot, message.chat.id, data.get("card_id"),
+                            _card_text(data, PROMPT_CATEGORY), habit_category_keyboard())
+    await state.update_data(name=name, card_id=card)
     await state.set_state(NewHabit.category)
-    await message.answer("Выберите <b>категорию</b>:", parse_mode="HTML", reply_markup=habit_category_keyboard())
 
 
 @router.message(NewHabit.category)
-async def habit_category(message: Message, state: FSMContext):
-    text = message.text.strip()
-    if text == "❌ Отмена":
-        await _cancel(message, state)
+async def habit_category_text(message: Message, state: FSMContext):
+    """На шаге категории текст не нужен — убираем и напоминаем про кнопки."""
+    data = await state.get_data()
+    await _delete_user_msg(message)
+    card = await _edit_card(message.bot, message.chat.id, data.get("card_id"),
+                            _card_text(data, PROMPT_CATEGORY, "Выберите категорию кнопкой."),
+                            habit_category_keyboard())
+    await state.update_data(card_id=card)
+
+
+@router.callback_query(NewHabit.category, F.data.startswith("habit_cat:"))
+async def cb_habit_category(call: CallbackQuery, state: FSMContext):
+    try:
+        category = db.HABIT_CATEGORIES[int(call.data.split(":")[1])]
+    except (ValueError, IndexError):
+        await call.answer("Категория не найдена.", show_alert=True)
         return
-    if text not in db.HABIT_CATEGORIES:
-        await message.answer("Выберите категорию из списка.")
-        return
-    await state.update_data(category=text)
+    data = await state.get_data()
+    data["category"] = category
+    card = await _edit_card(call.bot, call.message.chat.id, call.message.message_id,
+                            _card_text(data, PROMPT_TARGET), target_keyboard())
+    await state.update_data(category=category, card_id=card)
     await state.set_state(NewHabit.target)
-    await message.answer(
-        "Сколько раз в неделю хотите выполнять?",
-        reply_markup=target_keyboard(),
-    )
+    await call.answer()
+
+
+async def _set_target(bot, chat_id: int, state: FSMContext, target: int):
+    data = await state.get_data()
+    data["target"] = target
+    card = await _edit_card(bot, chat_id, data.get("card_id"),
+                            _card_text(data, PROMPT_TIME), cancel_keyboard())
+    await state.update_data(target=target, card_id=card)
+    await state.set_state(NewHabit.time)
+
+
+@router.callback_query(NewHabit.target, F.data.startswith("habit_target:"))
+async def cb_habit_target(call: CallbackQuery, state: FSMContext):
+    try:
+        target = int(call.data.split(":")[1])
+    except ValueError:
+        await call.answer()
+        return
+    await state.update_data(card_id=call.message.message_id)
+    await _set_target(call.bot, call.message.chat.id, state, target)
+    await call.answer()
 
 
 @router.message(NewHabit.target)
 async def habit_target(message: Message, state: FSMContext):
-    text = message.text.strip()
-    if text == "❌ Отмена":
-        await _cancel(message, state)
+    text = (message.text or "").strip()
+    await _delete_user_msg(message)
+    try:
+        target = int(text.split()[0])
+    except (ValueError, IndexError):
+        target = 0
+    if not 1 <= target <= 7:
+        data = await state.get_data()
+        card = await _edit_card(message.bot, message.chat.id, data.get("card_id"),
+                                _card_text(data, PROMPT_TARGET, "Выберите кнопкой или пришлите число от 1 до 7."),
+                                target_keyboard())
+        await state.update_data(card_id=card)
         return
-    mapping = {
-        "7 дней (каждый день)": 7,
-        "5 дней (рабочие)": 5,
-        "3 дня": 3,
-        "1 день": 1,
-    }
-    target = mapping.get(text)
-    if not target:
-        try:
-            target = int(text.split()[0])
-        except (ValueError, IndexError):
-            await message.answer("Выберите из кнопок или введите число.")
-            return
-    await state.update_data(target=target)
-    await state.set_state(NewHabit.time)
-    await message.answer(
-        "В какое время напоминать? Формат ЧЧ:ММ\n"
-        "Пример: <code>21:00</code>",
-        parse_mode="HTML",
-        reply_markup=remove_keyboard(),
-    )
+    await _set_target(message.bot, message.chat.id, state, target)
 
 
 @router.message(NewHabit.time)
 async def habit_time(message: Message, state: FSMContext):
-    t = parse_time(message.text)
+    t = parse_time(message.text or "")
+    await _delete_user_msg(message)
     if not t:
-        await message.answer("Не поняла время.🙄 Формат: <code>21:00</code>", parse_mode="HTML")
+        data = await state.get_data()
+        card = await _edit_card(message.bot, message.chat.id, data.get("card_id"),
+                                _card_text(data, PROMPT_TIME, "Не поняла время.🙄 Формат: <code>21:00</code>"),
+                                cancel_keyboard())
+        await state.update_data(card_id=card)
         return
 
-    data = await state.get_data()
+    data = await claim_final_step(state, NewHabit.time)
+    if data is None:
+        return
     hour, minute = t
     time_str = f"{hour:02d}:{minute:02d}"
 
@@ -177,16 +301,18 @@ async def habit_time(message: Message, state: FSMContext):
         }
         _scheduler.add_habit_schedule(habit)
 
-    await state.clear()
-    await message.answer(
+    done_kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="❌ Закрыть", callback_data="close_message")
+    ]])
+    await _edit_card(
+        message.bot, message.chat.id, data.get("card_id"),
         f"✅ <b>Привычка создана!</b>\n\n"
-        f"💪 {data['name']}\n"
+        f"💪 {escape(data['name'])}\n"
         f"🏷 {data['category']}\n"
         f"🎯 Цель: {data['target']} раз в неделю\n"
         f"⏰ Напоминание в {time_str}\n\n"
         f"Смотреть все привычки: /habits",
-        parse_mode="HTML",
-        reply_markup=remove_keyboard(),
+        done_kb,
     )
 
 
@@ -212,8 +338,3 @@ async def cmd_delete_habit(message: Message):
         _scheduler.remove_habit_schedule(habit_id)
 
     await message.answer(f"🗑 Привычка <b>{habit['name']}</b> удалена.", parse_mode="HTML")
-
-
-async def _cancel(message: Message, state: FSMContext):
-    await state.clear()
-    await message.answer("❌ Отменено.", reply_markup=remove_keyboard())
