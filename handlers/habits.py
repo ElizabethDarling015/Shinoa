@@ -64,6 +64,12 @@ def cancel_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[CANCEL_ROW])
 
 
+def close_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="❌ Закрыть", callback_data="close_message")
+    ]])
+
+
 def _card_text(data: dict, prompt: str, error: str | None = None) -> str:
     """Шапка карточки: уже выбранные значения + вопрос текущего шага."""
     lines = ["💪 <b>Новая привычка</b>", ""]
@@ -132,6 +138,7 @@ async def cb_habit_cancel(call: CallbackQuery, state: FSMContext):
 
 @router.message(Command("habits"))
 async def cmd_habits(message: Message):
+    await _delete_user_msg(message)
     habits = await db.get_habits(message.chat.id)
 
     if not habits:
@@ -140,6 +147,7 @@ async def cmd_habits(message: Message):
             "Создать первую: /habit_new\n\n"
             "<i>Примеры: вода 💧, спорт 🏃, чтение 📚, сон 😴</i>",
             parse_mode="HTML",
+            reply_markup=close_keyboard(),
         )
         return
 
@@ -152,12 +160,12 @@ async def cmd_habits(message: Message):
         status = "✅" if done_today else "⬜"
         streak_text = f" 🔥{streak}" if streak > 1 else ""
         parts.append(
-            f"{status} <b>{h['name']}</b>  <code>[#{h['id']}]</code>{streak_text}\n"
+            f"{status} <b>{escape(h['name'])}</b>  <code>[#{h['id']}]</code>{streak_text}\n"
             f"   {h['category']} · {week['done']}/{h['target_per_week']} за неделю · ⏰{h['reminder_time']}"
         )
 
     parts.append("\n<i>Удалить: /delete_habit &lt;id&gt;</i>")
-    await message.answer("\n\n".join(parts), parse_mode="HTML")
+    await message.answer("\n\n".join(parts), parse_mode="HTML", reply_markup=close_keyboard())
 
 
 @router.message(Command("habit_new"))
@@ -301,9 +309,6 @@ async def habit_time(message: Message, state: FSMContext):
         }
         _scheduler.add_habit_schedule(habit)
 
-    done_kb = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="❌ Закрыть", callback_data="close_message")
-    ]])
     await _edit_card(
         message.bot, message.chat.id, data.get("card_id"),
         f"✅ <b>Привычка создана!</b>\n\n"
@@ -312,29 +317,31 @@ async def habit_time(message: Message, state: FSMContext):
         f"🎯 Цель: {data['target']} раз в неделю\n"
         f"⏰ Напоминание в {time_str}\n\n"
         f"Смотреть все привычки: /habits",
-        done_kb,
+        close_keyboard(),
     )
 
 
 @router.message(Command("delete_habit"))
 async def cmd_delete_habit(message: Message):
+    await _delete_user_msg(message)
     parts = message.text.split()
     if len(parts) < 2:
-        await message.answer("Укажите id привычки: /delete_habit 1")
+        await message.answer("Укажите id привычки: /delete_habit 1", reply_markup=close_keyboard())
         return
     try:
         habit_id = int(parts[1])
     except ValueError:
-        await message.answer("id должен быть числом.")
+        await message.answer("id должен быть числом.", reply_markup=close_keyboard())
         return
 
     habit = await db.get_habit(habit_id)
     if not habit or habit["chat_id"] != message.chat.id:
-        await message.answer("Привычка не найдена.🙄")
+        await message.answer("Привычка не найдена.🙄", reply_markup=close_keyboard())
         return
 
     await db.delete_habit(habit_id, message.chat.id)
     if _scheduler:
         _scheduler.remove_habit_schedule(habit_id)
 
-    await message.answer(f"🗑 Привычка <b>{habit['name']}</b> удалена.", parse_mode="HTML")
+    await message.answer(f"🗑 Привычка <b>{escape(habit['name'])}</b> удалена.", parse_mode="HTML",
+                         reply_markup=close_keyboard())
