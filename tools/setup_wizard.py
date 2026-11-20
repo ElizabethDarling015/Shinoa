@@ -421,47 +421,195 @@ def _sudo() -> list[str]:
     return [] if os.geteuid() == 0 else ["sudo"]
 
 
-def _unit_text(user: str) -> str:
+# Сервисы VPN/прокси, после которых стоит запускать Шиноа (иначе при
+# загрузке машины бот может стартовать раньше туннеля и не достучаться
+# до api.telegram.org)
+VPN_UNIT_RE = re.compile(
+    r"^(sing-box|xray|v2ray|v2raya|mihomo|clash|clash-meta|hysteria\d*|tun2socks|"
+    r"amneziawg|awg-quick@.*|wg-quick@.*|openvpn.*|outline.*|shadowsocks.*|ss-local.*|"
+    r"nekoray|hiddify.*|tor)\.service$"
+)
+
+
+def _unit_text(user: str, after: list[str]) -> str:
+    venv_bin = VENV_PYTHON.parent
     return f"""[Unit]
-Description=Shinoa — личный бот-помощник
-After=network-online.target
+Description=Shinoa - Telegram Reminder Bot
 Wants=network-online.target
+After={' '.join(['network-online.target', *after])}
 
 [Service]
-Type=simple
 User={user}
 WorkingDirectory={ROOT}
+Environment="PATH={venv_bin}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 ExecStart={VENV_PYTHON} {ROOT / 'bot.py'}
-Restart=on-failure
+Restart=always
 RestartSec=10
-Environment=PYTHONUNBUFFERED=1
-# Запущенные из Шиноа сервисы (парсеры) должны переживать её перезапуск —
-# см. services/service_manager.py
 KillMode=process
+TimeoutStopSec=15
 
 [Install]
 WantedBy=multi-user.target
 """
 
 
+def _unit_normalized(text: str) -> list[str]:
+    """Для сравнения юнитов: без комментариев, пустых строк и лишних пробелов."""
+    return [line.strip() for line in text.splitlines()
+            if line.strip() and not line.strip().startswith(("#", ";"))]
+
+
+def _unit_after(text: str) -> list[str]:
+    """Юниты из After= (кроме network-online.target)."""
+    units = []
+    for line in text.splitlines():
+        key, _, value = line.partition("=")
+        if key.strip() == "After":
+            units += [u for u in value.split() if u != "network-online.target"]
+    return units
+
+
+def _active_vpn_units() -> list[str]:
+    try:
+        out = subprocess.run(
+            ["systemctl", "list-units", "--type=service", "--state=active", "--no-legend", "--plain"],
+            capture_output=True, text=True, timeout=15,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    units = []
+    for line in out.splitlines():
+        name = line.split()[0] if line.split() else ""
+        if VPN_UNIT_RE.match(name):
+            units.append(name)
+    return units
+
+
+def _choose_after(old_text: str | None) -> list[str]:
+    """Спрашивает, после каких VPN/прокси-сервисов запускать Шиноа."""
+    previous = _unit_after(old_text) if old_text else []
+    after: list[str] = []
+    for unit in previous:
+        if ask_yes(f"В текущем юните Шиноа запускается после {unit}. Оставить?", True):
+            after.append(unit)
+    for unit in _active_vpn_units():
+        if unit in previous:
+            continue
+        if ask_yes(f"Найден активный {unit} (VPN/прокси). Запускать Шиноа после него?", True):
+            after.append(unit)
+    while True:
+        try:
+            extra = input("Ещё сервис, после которого запускать (например sing-box.service; Enter — нет): ").strip()
+        except EOFError:
+            sys.exit("Ввод прерван.")
+        if not extra:
+            return after
+        if not extra.endswith((".service", ".target")):
+            extra += ".service"
+        if extra not in after:
+            after.append(extra)
+
+
+def _systemctl_paths() -> list[str]:
+    paths = []
+    for p in ("/usr/bin/systemctl", "/bin/systemctl"):
+        if Path(p).exists() and p not in paths:
+            paths.append(p)
+    return paths or [shutil.which("systemctl") or "/usr/bin/systemctl"]
+
+
+def _restart_allowed(user: str) -> bool:
+    """
+    Может ли user выполнить `sudo systemctl restart shinoa.service` без пароля.
+
+    Смотрим список прав (sudo -l) и ищем NOPASSWD-разрешение именно на эту
+    команду или на ALL. Проверка `sudo -n -l <команда>` не годится: если у
+    пользователя есть хоть одно NOPASSWD-правило, она подтверждает любую
+    разрешённую команду, даже ту, что на деле потребует пароль.
+    """
+    wanted = {f"{p} restart {SERVICE_NAME}.service" for p in _systemctl_paths()}
+    if os.geteuid() == 0:
+        if user == "root":
+            return True
+        cmd = ["sudo", "-l", "-U", user]
+    else:
+        # -k: не учитывать уже введённый пароль, -n: не спрашивать его
+        cmd = ["sudo", "-n", "-k", "-l"]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        return False
+    for line in result.stdout.splitlines():
+        if "NOPASSWD:" not in line:
+            continue
+        allowed = [c.strip() for c in line.split("NOPASSWD:", 1)[1].split(",")]
+        if any(c == "ALL" or c in wanted for c in allowed):
+            return True
+    return False
+
+
+def setup_restart_sudo(user: str) -> None:
+    """
+    Кнопка перезапуска в настройках бота вызывает
+    `sudo systemctl restart shinoa.service`. Без разрешения на это без пароля
+    бот перезапускается в обход systemd (os.execv) — работает, но хуже.
+    """
+    if _restart_allowed(user):
+        ok(f"Пользователю {user} уже можно перезапускать {SERVICE_NAME}.service без пароля.")
+        return
+    rule_path = Path(f"/etc/sudoers.d/{SERVICE_NAME}")
+    commands = ", ".join(f"{p} restart {SERVICE_NAME}.service" for p in _systemctl_paths())
+    rule = f"# Кнопка «Перезапуск» в настройках Шиноа\n{user} ALL=(root) NOPASSWD: {commands}\n"
+    print()
+    info("Кнопка «Перезапуск» в настройках бота выполняет sudo systemctl restart "
+         f"{SERVICE_NAME}.service. Чтобы это работало без пароля, нужно правило:")
+    print(_c("2", rule.rstrip()))
+    info(f"Разрешает только перезапуск Шиноа, ничего больше. Будет записано в {rule_path}.")
+    if not ask_yes("Добавить правило?", True):
+        info("Без правила бот будет перезапускаться в обход systemd.")
+        return
+    with tempfile.NamedTemporaryFile("w", delete=False, encoding="utf-8") as tmp:
+        tmp.write(rule)
+    try:
+        # проверка синтаксиса до установки — битый sudoers ломает sudo целиком
+        visudo = shutil.which("visudo") or "/usr/sbin/visudo"
+        check = subprocess.run([*_sudo(), visudo, "-cf", tmp.name], capture_output=True, text=True)
+        if check.returncode != 0:
+            err(f"visudo отклонил правило, ничего не записано: {check.stdout or check.stderr}")
+            return
+        subprocess.run([*_sudo(), "install", "-m", "440", "-o", "root", "-g", "root",
+                        tmp.name, str(rule_path)], check=True)
+        ok(f"Правило добавлено: {rule_path}")
+    except subprocess.CalledProcessError as e:
+        err(f"Не удалось записать правило: {e}")
+    finally:
+        os.unlink(tmp.name)
+
+
 def install_service() -> bool:
     unit_path = Path(f"/etc/systemd/system/{SERVICE_NAME}.service")
     user = os.environ.get("SUDO_USER") or getpass.getuser()
-    text = _unit_text(user)
+    old = unit_path.read_text(encoding="utf-8", errors="replace") if unit_path.exists() else None
 
-    if unit_path.exists():
-        old = unit_path.read_text(encoding="utf-8", errors="replace")
-        if old == text:
-            info(f"{unit_path} уже такой, как нужно.")
+    after = _choose_after(old)
+    text = _unit_text(user, after)
+
+    if old is not None:
+        if _unit_normalized(old) == _unit_normalized(text):
+            info(f"{unit_path} уже такой, как нужно — не трогаю.")
+            text = None
         else:
-            warn(f"{unit_path} уже есть и отличается от нового:")
-            print(_c("2", old))
-            if not ask_yes("Заменить его?", False):
+            warn(f"{unit_path} уже есть и отличается от нового.")
+            print(_c("2", "── сейчас ──"))
+            print(_c("2", old.rstrip()))
+            print(_c("2", "── будет ──"))
+            print(_c("2", text.rstrip()))
+            if not ask_yes("Заменить?", False):
                 info("Оставляю прежний юнит.")
                 text = None
     if text:
-        print(_c("2", text))
-        info(f"Будет записан в {unit_path} (нужен sudo).")
+        if old is None:
+            print(_c("2", text.rstrip()))
+        info(f"Записываю {unit_path} (нужен sudo).")
         with tempfile.NamedTemporaryFile("w", delete=False, encoding="utf-8") as tmp:
             tmp.write(text)
         try:
@@ -482,6 +630,8 @@ def install_service() -> bool:
         err(f"Сервис не запустился (состояние: {state}). Последние строки лога:")
         subprocess.run([*_sudo(), "journalctl", "-u", SERVICE_NAME, "-n", "30", "--no-pager"])
         return False
+
+    setup_restart_sudo(user)
     print()
     info(f"Лог:        sudo journalctl -u {SERVICE_NAME} -f")
     info(f"Перезапуск: sudo systemctl restart {SERVICE_NAME}")
