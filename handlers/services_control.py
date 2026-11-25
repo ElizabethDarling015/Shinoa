@@ -494,14 +494,19 @@ def _card_keyboard(service_id: str, minimal: bool = False) -> InlineKeyboardMark
             InlineKeyboardButton(text="⏰ Отложенный старт", callback_data=f"svc_start_delayed:{service_id}"),
         ])
 
-    rows.append([
-        InlineKeyboardButton(text="🧪 Тест", callback_data=f"svc_test:{service_id}"),
-        InlineKeyboardButton(text="⚙️ Настройки", callback_data=f"svc_settings:{service_id}"),
-    ])
     if _has_docs_scan(get_service(service_id) or {}):
         rows.append([
-            InlineKeyboardButton(text="📜 Скан документов", callback_data=f"svc_docs:{service_id}"),
+            InlineKeyboardButton(text="🧪 Тест", callback_data=f"svc_test:{service_id}"),
             InlineKeyboardButton(text="➖", callback_data="svc_noop"),
+        ])
+        rows.append([
+            InlineKeyboardButton(text="📜 Скан документов", callback_data=f"svc_docs:{service_id}"),
+            InlineKeyboardButton(text="⚙️ Настройки", callback_data=f"svc_settings:{service_id}"),
+        ])
+    else:
+        rows.append([
+            InlineKeyboardButton(text="🧪 Тест", callback_data=f"svc_test:{service_id}"),
+            InlineKeyboardButton(text="⚙️ Настройки", callback_data=f"svc_settings:{service_id}"),
         ])
 
     if minimal:
