@@ -331,6 +331,13 @@ _LEVEL_EMOJI = {"WARNING": "⚠️", "ERROR": "‼️", "CRITICAL": "🚫",
                 "API_WARNING": "🟨", "API_ERROR": "🟥"}
 _EVENTS_MAX_LINES = 30      # см. обсуждение: "последние 30, если влезут"
 _EVENTS_CHAR_BUDGET = 3500  # с запасом от лимита Telegram в 4096 на всё сообщение
+# Разделитель кусков лога (просьба 09.12.26): соседние куски ленты сливаются
+# в сплошное полотно. Строка совпадает с LOG_CHUNK_DIVIDER в logging_setup.py
+# парсера: свежий парсер (патч log_divider) сам дописывает её в конец message
+# каждой записи events.jsonl. Здесь такой хвост срезается, а записи отбиваются
+# разделителем при склейке (см. _events_text) — лента разделена и со старым
+# парсером (без патча), и с новым (без задвоения разделителя).
+_EVENTS_DIVIDER = "━━━━━━━━━━━━━━━━━━━"
 
 
 def _events_path(service_id: str, run_id: int) -> Path | None:
@@ -391,9 +398,10 @@ def _read_last_events(events_path: Path) -> tuple[list[str], int]:
     """
     Читает events.jsonl и возвращает (строки_для_показа, всего_записей).
     Строки — уже отформатированный HTML-текст с эмодзи уровня и локальным
-    временем (Екатеринбург, как и везде в Shinoa). Берёт последние
-    _EVENTS_MAX_LINES, но дополнительно подрезает по _EVENTS_CHAR_BUDGET,
-    если даже 30 коротких строк почему-то не влезли (длинные message).
+    временем (Екатеринбург, как и везде в Shinoa) жирным, а не моноширинным.
+    Берёт последние _EVENTS_MAX_LINES, но дополнительно подрезает по
+    _EVENTS_CHAR_BUDGET, если даже 30 коротких строк почему-то не влезли
+    (длинные message).
     """
     try:
         raw_lines = events_path.read_text(encoding="utf-8").splitlines()
@@ -418,11 +426,21 @@ def _read_last_events(events_path: Path) -> tuple[list[str], int]:
         except ValueError:
             ts_str = "??:??:??"
         message = html.escape(str(entry.get("message", "")))
-        formatted.append(f"{emoji} <code>{ts_str}</code> {message}")
+        # Свежий парсер дописывает разделитель в конец message
+        # (logging_setup.LOG_CHUNK_DIVIDER) — срезаем хвост: разделителем
+        # между записями отбиваемся ровно один раз (см. _EVENTS_DIVIDER)
+        if message.endswith(_EVENTS_DIVIDER):
+            message = message[: -len(_EVENTS_DIVIDER)].rstrip("\n")
+        # время жирным, а не моноширинным (просьба 09.12.26)
+        formatted.append(f"{emoji} <b>{ts_str}</b> {message}")
 
     # Если даже после отбора по числу строк не влезаем в бюджет символов —
     # отрезаем с начала (самые старые из уже отобранных), самые свежие важнее.
-    while formatted and sum(len(x) for x in formatted) > _EVENTS_CHAR_BUDGET:
+    # В длине учитываем и разделители между записями (переводы строк вокруг них).
+    def _total_len(lines: list[str]) -> int:
+        return sum(len(x) for x in lines) + max(0, len(lines) - 1) * (len(_EVENTS_DIVIDER) + 2)
+
+    while formatted and _total_len(formatted) > _EVENTS_CHAR_BUDGET:
         formatted.pop(0)
 
     return formatted, total
@@ -447,7 +465,8 @@ def _events_text(service_id: str, run_id: int, cfg: dict) -> str:
 
     shown = len(lines)
     note = f"\n\n<i>Показаны последние {shown} из {total}</i>" if shown < total else ""
-    return f"{header}\n\n" + "\n".join(lines) + note
+    # Куски лога отбиваются разделителем: соседние записи не сливаются в полотно
+    return f"{header}\n\n" + f"\n{_EVENTS_DIVIDER}\n".join(lines) + note
 
 
 # ──────────────────────────────────────────────────────────
